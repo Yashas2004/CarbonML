@@ -173,9 +173,15 @@ What these results show:
   4.4 kJ at no accuracy cost. At the other budgets it spent everything.
 
 Full per-run table, including GPU utilisation, memory and gCO₂e, is in
-`results/cifar10_gpu_trim/summary.md` after running the config. The
-`config_energy_profile.png` figure (energy per sample of every `carbon_opt`
-candidate) is in [`docs/figures/`](docs/figures/config_energy_profile.png).
+`results/cifar10_gpu_trim/summary.md` after running the config.
+
+Energy per training sample of every candidate `carbon_opt` profiled (GPU
+energy measured, CPU energy estimated; from short probes, so treat small
+differences as noise). Cheaper per sample is not the same as better per joule:
+the cheapest configs learn fastest early but plateau lower (see
+*Successive-halving bias* under [Measurement notes](#measurement-notes-and-limitations)).
+
+![Energy per training sample of carbon_opt's candidate configs](docs/figures/config_energy_profile.png)
 
 ## Measurement notes and limitations
 
