@@ -24,3 +24,4 @@ Energy-budgeted training research project (PyTorch). Goal: best model quality un
 - Keep the code CPU-runnable; tests must not need a GPU or a download.
 - New strategies need a test in `tests/test_carbonml.py` (the parametrised budget test covers registered strategies automatically).
 - Plots: fixed colour per strategy (analysis.PALETTE order), one y-axis per chart.
+- Commits: author is the user only. Never add Co-Authored-By, Claude-Session or any Claude/AI attribution lines to commit messages or PRs.
