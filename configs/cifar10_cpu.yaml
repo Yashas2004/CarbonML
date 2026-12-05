@@ -1,0 +1,28 @@
+# CIFAR-10 on a CPU-only laptop (~1-3 h depending on cores). Small models, small budgets.
+name: cifar10_cpu
+dataset: cifar10
+device: cpu
+seeds: [0]
+base_config:
+  arch: cnn
+  width: 1.0
+  batch_size: 128
+  lr: 0.05
+  epochs: 8
+budgets_epochs: [1, 2, 4, 8]
+strategies:
+  - static
+  - budget_lr
+  - progressive
+  - green_stop
+  - name: carbon_opt
+    explore_frac: 0.25
+    candidates:
+      - {arch: cnn, width: 0.5}
+      - {arch: cnn, width: 1.0}
+      - {arch: resnet8, width: 0.5}
+      - {arch: resnet8, width: 1.0}
+      - {arch: mobilenet, width: 0.5}
+      - {arch: cnn, width: 1.0, precision: bf16}
+      - {arch: cnn, width: 1.0, cpu_threads: 2}
+      - {arch: cnn, width: 1.0, resolution: 24}

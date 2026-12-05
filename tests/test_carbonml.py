@@ -1,0 +1,89 @@
+import json
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from carbonml.data import TensorLoader, make_synthetic
+from carbonml.energy import EnergyMeter
+from carbonml.models import ARCHS, build_model, estimate_flops
+from carbonml.runner import run_experiment
+from carbonml.strategies import REGISTRY, fit_saturating, make_strategy
+from carbonml.trainer import BudgetSession, TrainConfig
+
+
+@pytest.fixture(scope="module")
+def data():
+    return make_synthetic(n_train=600, n_val=200, n_test=200)
+
+
+def test_meter_is_monotonic_and_reports():
+    m = EnergyMeter(device="cpu", interval_s=0.02).start()
+    a = m.joules()
+    x = torch.randn(300, 300)
+    for _ in range(50):
+        x = x @ x.T / 300
+    b = m.joules()
+    rep = m.stop()
+    assert b >= a >= 0
+    assert rep.total_j > 0 and rep.elapsed_s > 0
+    assert rep.sources["cpu"] in {"rapl", "estimated_tdp"}
+
+
+@pytest.mark.parametrize("arch", sorted(ARCHS))
+def test_models_forward(arch):
+    m = build_model(arch, 10, 3, 0.5)
+    assert m(torch.randn(2, 3, 32, 32)).shape == (2, 10)
+    assert m(torch.randn(2, 3, 16, 16)).shape == (2, 10)  # progressive resizing
+    assert estimate_flops(m) > 0
+
+
+def test_loader_fraction_and_resolution(data):
+    ld = TensorLoader(data, 64, fraction=0.5, resolution=16)
+    xb, yb = next(iter(ld))
+    assert xb.shape == (64, 3, 16, 16) and ld.num_samples == 300
+
+
+@pytest.mark.parametrize("name", sorted(REGISTRY))
+def test_strategy_respects_budget(data, name):
+    base = TrainConfig(arch="cnn", width=0.5, batch_size=64, epochs=2, warmup_steps=5)
+    spec = {"name": name}
+    if name == "carbon_opt":
+        spec["candidates"] = [{"arch": "cnn", "width": 0.5}, {"arch": "cnn", "width": 0.25}]
+    strat = make_strategy(spec, base)
+    budget = 40.0  # joules - small
+    with BudgetSession(data, budget, device="cpu", check_every=1) as s:
+        final = strat.execute(s)
+    assert final is not None
+    # small overshoot allowed: one step between checks + one eval pass
+    assert s.report.total_j <= budget * 1.5 + 5
+    acc = s.accuracy(final.model, "test")
+    assert 0.0 <= acc <= 1.0
+
+
+def test_fit_saturating_recovers_curve():
+    e = np.linspace(1, 10, 10)
+    acc = 0.9 - 0.5 * e ** -0.7
+    a, b, c = fit_saturating(e, acc)
+    assert abs(a - 0.9) < 0.02
+
+
+def test_run_experiment_end_to_end(tmp_path):
+    cfg = {
+        "name": "t",
+        "dataset": "synthetic",
+        "dataset_kwargs": {"n_train": 400, "n_val": 100, "n_test": 100},
+        "device": "cpu",
+        "base_config": {"arch": "cnn", "width": 0.25, "batch_size": 64, "epochs": 1},
+        "budgets_kj": [0.02],
+        "strategies": ["static", "budget_lr"],
+    }
+    out = run_experiment(cfg, tmp_path, log=lambda *a: None)
+    rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+    assert {r["strategy"] for r in rows} == {"static", "budget_lr"}
+    assert all(not math.isnan(r["test_acc"]) for r in rows)
+    from carbonml.analysis import plot_all, write_summary
+
+    assert plot_all(out)
+    assert write_summary(out).exists()

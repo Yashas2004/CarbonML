@@ -1,0 +1,242 @@
+"""Turn runs.jsonl into plots and a markdown summary that answers the research question."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+# Fixed categorical order: colour follows the strategy, never its rank.
+PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+ORDER = ["static", "budget_lr", "progressive", "green_stop", "carbon_opt"]
+TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
+
+
+def _style():
+    plt.rcParams.update({
+        "figure.dpi": 130, "savefig.dpi": 160, "font.size": 10,
+        "axes.edgecolor": TEXT2, "axes.labelcolor": TEXT, "axes.titlesize": 12,
+        "axes.titleweight": "bold", "xtick.color": TEXT2, "ytick.color": TEXT2,
+        "axes.spines.top": False, "axes.spines.right": False,
+        "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "legend.frameon": False,
+    })
+
+
+def load_runs(exp_dir: str | Path) -> pd.DataFrame:
+    rows = [json.loads(line) for line in Path(exp_dir, "runs.jsonl").read_text().splitlines() if line.strip()]
+    return pd.DataFrame(rows)
+
+
+def _strategy_order(df):
+    labels = list(dict.fromkeys(df["strategy"]))
+    known = [s for s in ORDER if s in labels]
+    return known + [s for s in labels if s not in known]
+
+
+def _colors(labels):
+    return {s: (PALETTE[i % len(PALETTE)], MARKERS[i % len(MARKERS)]) for i, s in enumerate(labels)}
+
+
+def summarize(df: pd.DataFrame) -> pd.DataFrame:
+    g = df.groupby(["strategy", "budget_j"])
+    out = g.agg(
+        test_acc=("test_acc", "mean"),
+        test_acc_std=("test_acc", "std"),
+        energy_kj=("energy_j", lambda x: x.mean() / 1000),
+        budget_used=("budget_used_frac", "mean"),
+        time_s=("time_s", "mean"),
+        gpu_util=("gpu_util_mean", "mean"),
+        gpu_mem_mb=("gpu_mem_peak_mb", "mean"),
+        rss_mb=("rss_peak_mb", "mean"),
+        co2_g=("co2_g", "mean"),
+        n=("seed", "count"),
+    ).reset_index()
+    out["budget_kj"] = out["budget_j"] / 1000
+    return out
+
+
+def energy_savings(df: pd.DataFrame, reference: str = "static", tolerance: float = 0.005) -> pd.DataFrame:
+    """For each strategy: least energy (kJ actually used) whose mean accuracy is within
+    ``tolerance`` of the reference strategy's best mean accuracy. This is the
+    headline answer to: can adaptive training match quality with less energy?"""
+    s = summarize(df)
+    if reference not in set(s["strategy"]):
+        return pd.DataFrame()
+    target = s[s.strategy == reference].test_acc.max() - tolerance
+    ref_e = s[(s.strategy == reference) & (s.test_acc >= target)].energy_kj.min()
+    rows = []
+    for strat, grp in s.groupby("strategy"):
+        ok = grp[grp.test_acc >= target]
+        e = ok.energy_kj.min() if len(ok) else float("nan")
+        rows.append({
+            "strategy": strat,
+            "target_acc": target,
+            "energy_to_target_kj": e,
+            "saving_vs_reference": (1 - e / ref_e) if len(ok) and ref_e > 0 else float("nan"),
+            "best_acc": grp.test_acc.max(),
+        })
+    return pd.DataFrame(rows)
+
+
+def plot_all(exp_dir: str | Path) -> list[Path]:
+    """Writes figures/*.png. Energy axes use J or kJ depending on scale."""
+    _style()
+    exp_dir = Path(exp_dir)
+    figdir = exp_dir / "figures"
+    figdir.mkdir(exist_ok=True)
+    df = load_runs(exp_dir)
+    labels = _strategy_order(df)
+    cm = _colors(labels)
+    s = summarize(df)
+    paths = []
+    big = df.budget_j.max() >= 5000
+    unit, k = ("kJ", 1000.0) if big else ("J", 1.0)
+    s["budget_u"] = s.budget_j / k
+
+    # 1. accuracy vs energy budget -------------------------------------------
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for lab in labels:
+        d = s[s.strategy == lab].sort_values("budget_u")
+        c, m = cm[lab]
+        ax.plot(d.budget_u, 100 * d.test_acc, color=c, marker=m, lw=2, ms=7, label=lab,
+                markeredgecolor="white", markeredgewidth=1.5)
+        if d.test_acc_std.notna().any():
+            ax.fill_between(d.budget_u, 100 * (d.test_acc - d.test_acc_std.fillna(0)),
+                            100 * (d.test_acc + d.test_acc_std.fillna(0)), color=c, alpha=0.12, lw=0)
+        if len(labels) <= 4:  # direct labels only when they cannot collide into a pile
+            ax.annotate(lab, (d.budget_u.iloc[-1], 100 * d.test_acc.iloc[-1]), xytext=(6, 0),
+                        textcoords="offset points", va="center", fontsize=8, color=TEXT)
+    ax.set_xscale("log")
+    ax.set_xlabel(f"Energy budget ({unit}, log scale)")
+    ax.set_ylabel("Test accuracy (%)")
+    ax.set_title("Accuracy under a fixed energy budget")
+    ax.legend(loc="lower right", fontsize=8)
+    paths.append(_save(fig, figdir / "accuracy_vs_budget.png"))
+
+    # 2. accuracy vs energy actually used (all runs) ---------------------------
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for lab in labels:
+        d = df[df.strategy == lab]
+        c, m = cm[lab]
+        ax.scatter(d.energy_j / k, 100 * d.test_acc, color=c, marker=m, s=46, label=lab,
+                   edgecolor="white", linewidth=1.2, zorder=3)
+    ax.set_xscale("log")
+    ax.set_xlabel(f"Energy actually used ({unit}, log scale)")
+    ax.set_ylabel("Test accuracy (%)")
+    ax.set_title("Accuracy vs energy (each point is one run)")
+    ax.legend(fontsize=8)
+    paths.append(_save(fig, figdir / "accuracy_vs_energy.png"))
+
+    # 3. learning curves at largest budget, seed 0 -----------------------------
+    bmax = df.budget_j.max()
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for lab in labels:
+        d = df[(df.strategy == lab) & (df.budget_j == bmax)].sort_values("seed")
+        if d.empty or not d.iloc[0]["curve"]:
+            continue
+        cur = pd.DataFrame(d.iloc[0]["curve"])
+        c, m = cm[lab]
+        probe = cur.phase.str.startswith("probe")
+        if probe.any():  # carbon_opt exploration: many candidates, shown as faint points
+            ax.scatter(cur.energy_j[probe] / k, 100 * cur.val_acc[probe], color=c, s=14, alpha=0.45, lw=0)
+        main = cur[~probe]
+        ax.plot(main.energy_j / k, 100 * main.val_acc, color=c, lw=2, label=lab)
+    ax.axvline(bmax / k, color=TEXT2, lw=1, ls="--")
+    ax.text(bmax / k, ax.get_ylim()[0], " budget", color=TEXT2, fontsize=8, va="bottom")
+    ax.set_xlabel(f"Energy spent ({unit})")
+    ax.set_ylabel("Validation accuracy (%)")
+    ax.set_title(f"Learning curves vs energy (budget {_j(bmax)})")
+    ax.legend(fontsize=8, loc="lower right")
+    ax.text(0.01, 0.99, "faint dots: carbon_opt probes of candidate configs", transform=ax.transAxes,
+            fontsize=7, color=TEXT2, va="top")
+    paths.append(_save(fig, figdir / "learning_curves.png"))
+
+    # 4. budget utilisation -----------------------------------------------------
+    budgets = sorted(s.budget_u.unique())
+    fig, ax = plt.subplots(figsize=(6.4, 3.8))
+    w = 0.8 / max(len(labels), 1)
+    for i, lab in enumerate(labels):
+        d = s[s.strategy == lab].set_index("budget_u").reindex(budgets)
+        xs = [j + (i - (len(labels) - 1) / 2) * w for j in range(len(budgets))]
+        ax.bar(xs, 100 * d.budget_used, width=w * 0.9, color=cm[lab][0], label=lab)
+    ax.set_xticks(range(len(budgets)), [f"{b:.3g}" for b in budgets])
+    ax.set_xlabel(f"Energy budget ({unit})")
+    ax.set_ylabel("Budget used (%)")
+    ax.set_title("How much of the budget each strategy spends")
+    ax.legend(fontsize=8, ncol=min(3, len(labels)))
+    ax.grid(axis="x", visible=False)
+    paths.append(_save(fig, figdir / "budget_used.png"))
+
+    # 5. carbon_opt hardware/config profile -------------------------------------
+    prof = [p for notes in df.get("notes", []) if isinstance(notes, dict) for p in notes.get("profile", [])]
+    if prof:
+        p = pd.DataFrame(prof).groupby("config").mean(numeric_only=True).sort_values("j_per_sample")
+        fig, ax = plt.subplots(figsize=(6.4, 0.45 * len(p) + 1.2))
+        ax.barh(p.index, 1000 * p.j_per_sample, color=PALETTE[0], height=0.6)
+        for y, v in enumerate(1000 * p.j_per_sample):
+            ax.text(v, y, f" {v:.2f}", va="center", fontsize=8, color=TEXT)
+        ax.invert_yaxis()
+        ax.set_xlabel("Measured energy per training sample (mJ)")
+        ax.set_title("Candidate configs profiled by carbon_opt")
+        ax.grid(axis="y", visible=False)
+        paths.append(_save(fig, figdir / "config_energy_profile.png"))
+    return paths
+
+
+def _j(j: float) -> str:
+    if pd.isna(j):
+        return "not reached"
+    return f"{j / 1000:.2f} kJ" if j >= 1000 else f"{j:.0f} J"
+
+
+def _save(fig, path):
+    fig.tight_layout()
+    fig.savefig(path, facecolor="white")
+    plt.close(fig)
+    return path
+
+
+def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
+    exp_dir = Path(exp_dir)
+    df = load_runs(exp_dir)
+    meta = json.loads((exp_dir / "meta.json").read_text()) if (exp_dir / "meta.json").exists() else {}
+    s = summarize(df)
+    est = any(bool(src.get("estimated")) for src in df.energy_sources if isinstance(src, dict))
+    lines = [f"# Results: {exp_dir.name}", ""]
+    hw = meta.get("hardware", {})
+    if hw:
+        lines += [f"Hardware: `{hw.get('gpu') or hw.get('cpu')}` on `{hw.get('device')}`, torch {hw.get('torch')}", ""]
+    if est:
+        lines += ["> **Note:** some energy numbers are *estimated* from CPU utilisation x TDP because "
+                  "no hardware counter (NVML / RAPL) was readable. Compare strategies with each "
+                  "other, not with numbers from other machines.", ""]
+    lines += ["## Accuracy and resources per budget", "",
+              "| strategy | budget | test acc | ± std | energy used | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    fmt = lambda v, f: "-" if pd.isna(v) else format(v, f)
+    for _, r in s.sort_values(["budget_kj", "strategy"]).iterrows():
+        lines.append(
+            f"| {r.strategy} | {_j(r.budget_j)} | {100 * r.test_acc:.2f}% | {fmt(100 * r.test_acc_std, '.2f')} "
+            f"| {_j(1000 * r.energy_kj)} | {100 * r.budget_used:.0f}% | {r.time_s:.0f} | {fmt(r.gpu_util, '.0f')} "
+            f"| {fmt(r.gpu_mem_mb, '.0f')} | {r.rss_mb:.0f} | {r.co2_g:.3g} |"
+        )
+    sav = energy_savings(df, reference)
+    if not sav.empty:
+        lines += ["", f"## Energy to match `{reference}` (within 0.5 pp of its best accuracy)", "",
+                  "| strategy | target acc | energy to target | saving vs reference |", "|---|---|---|---|"]
+        for _, r in sav.iterrows():
+            lines.append(f"| {r.strategy} | {100 * r.target_acc:.2f}% | {_j(1000 * r.energy_to_target_kj)} "
+                         f"| {fmt(100 * r.saving_vs_reference, '.0f')}{'%' if not pd.isna(r.saving_vs_reference) else ''} |")
+    winners = [n.get("winner") for n in df.get("notes", []) if isinstance(n, dict) and n.get("winner")]
+    if winners:
+        lines += ["", "## Configs chosen by carbon_opt", ""] + [f"- `{w}`" for w in winners]
+    lines += ["", "## Figures", ""] + [f"![{p.stem}](figures/{p.name})" for p in sorted((exp_dir / "figures").glob("*.png"))]
+    out = exp_dir / "summary.md"
+    out.write_text("\n".join(lines) + "\n")
+    return out

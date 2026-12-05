@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carbonml"
+version = "0.1.0"
+description = "Energy-aware ML training: get the best model under a fixed energy budget"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Yashas R" }]
+dependencies = [
+  "torch>=2.1",
+  "torchvision>=0.16",
+  "numpy",
+  "pandas",
+  "matplotlib",
+  "psutil",
+  "pyyaml",
+]
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py>=12"]
+carbon = ["codecarbon>=2.3"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+carbonml = "carbonml.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["carbonml*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E731", "B023", "E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

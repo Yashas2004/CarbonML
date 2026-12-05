@@ -1,0 +1,163 @@
+"""Experiment runner: strategies x energy budgets x seeds -> results/<name>/runs.jsonl."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+import yaml
+
+from .data import load_dataset
+from .energy import EnergyMeter, try_set_gpu_power_limit
+from .strategies import make_strategy
+from .trainer import BudgetSession, TrainConfig, resolve_device
+
+
+def load_config(path: str | os.PathLike) -> dict:
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def hardware_info(device: str) -> dict:
+    info = {
+        "device": device,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cpu": platform.processor() or platform.machine(),
+        "cpu_threads": torch.get_num_threads(),
+    }
+    if device.startswith("cuda"):
+        info["gpu"] = torch.cuda.get_device_name(0)
+    return info
+
+
+def calibrate(data, base: TrainConfig, device: str, epochs: float = 1.0, log=print) -> dict:
+    """Measure joules for ``epochs`` of the base config (used to size budgets)."""
+    meter = EnergyMeter(device=device)
+    with BudgetSession(data, budget_j=float("inf"), device=device, meter=meter) as s:
+        run = s.new_run(base.with_(schedule="constant"))
+        # warm-up a few steps so cuDNN autotune / allocation isn't billed to the epoch
+        s.train(run, epochs=0.05)
+        e0, t0 = s.spent_j, s.elapsed_s
+        s.train(run, epochs=epochs)
+        j = (s.spent_j - e0) / epochs
+        t = (s.elapsed_s - t0) / epochs
+    out = {
+        "config": base.short(),
+        "joules_per_epoch": j,
+        "seconds_per_epoch": t,
+        "energy_sources": meter.sources,
+        "estimated": meter.is_estimated,
+    }
+    log(f"[calibrate] {base.short()}: {j:,.0f} J/epoch, {t:.1f} s/epoch, sources={meter.sources}")
+    return out
+
+
+def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
+    name = cfg.get("name", "experiment")
+    out = Path(out_dir or cfg.get("out_dir", "results")) / name
+    out.mkdir(parents=True, exist_ok=True)
+    device = resolve_device(cfg.get("device", "auto"))
+    power_status = try_set_gpu_power_limit(cfg.get("gpu_power_limit_w"))
+    seeds = cfg.get("seeds", [0])
+    base = TrainConfig(**cfg.get("base_config", {}))
+    ds_kw = cfg.get("dataset_kwargs", {})
+    data = load_dataset(cfg.get("dataset", "cifar10"), cfg.get("data_root", "./data"), seed=0, **ds_kw)
+    log(f"device={device} dataset={data.name} train={len(data.x_train)} val={len(data.x_val)} "
+        f"test={len(data.x_test)} power_limit={power_status}")
+
+    # ---- budgets: absolute (kJ) or relative to measured J/epoch of the base config
+    calib = None
+    if "budgets_kj" in cfg:
+        budgets = [b * 1000.0 for b in cfg["budgets_kj"]]
+    else:
+        calib = calibrate(data, base, device, cfg.get("calibration_epochs", 1.0), log=log)
+        budgets = [k * calib["joules_per_epoch"] for k in cfg.get("budgets_epochs", [5, 10, 20])]
+    meta = {
+        "name": name,
+        "config": cfg,
+        "hardware": hardware_info(device),
+        "calibration": calib,
+        "budgets_j": budgets,
+        "gpu_power_limit": power_status,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
+
+    done = set()
+    runs_path = out / "runs.jsonl"
+    if runs_path.exists() and cfg.get("resume", True):
+        for line in runs_path.read_text().splitlines():
+            r = json.loads(line)
+            done.add((r["strategy"], round(r["budget_j"]), r["seed"]))
+
+    carbon = cfg.get("carbon_intensity_g_per_kwh")
+    for budget in budgets:
+        for spec in cfg["strategies"]:
+            for seed in seeds:
+                strat = make_strategy(spec, base)
+                key = (strat.label, round(budget), seed)
+                if key in done:
+                    log(f"skip {key} (already in runs.jsonl)")
+                    continue
+                log(f"\n=== {strat.label} | budget {_fmt_j(budget)} | seed {seed} ===")
+                rec = run_one(data, strat, budget, seed, device, carbon, log)
+                with runs_path.open("a") as f:
+                    f.write(json.dumps(rec, default=float) + "\n")
+                log(f"=> test_acc={rec['test_acc']:.4f} energy={_fmt_j(rec['energy_j'])} "
+                    f"({100 * rec['budget_used_frac']:.0f}% of budget) time={rec['time_s']:.0f}s")
+    return out
+
+
+def _fmt_j(j: float) -> str:
+    return f"{j / 1000:.2f} kJ" if j >= 1000 else f"{j:.0f} J"
+
+
+def run_one(data, strat, budget_j, seed, device, carbon_intensity=None, log=print) -> dict:
+    torch.manual_seed(seed)
+    kw = {"carbon_intensity_g_per_kwh": carbon_intensity} if carbon_intensity else {}
+    meter = EnergyMeter(device=device, **kw)
+    if device.startswith("cuda"):
+        torch.cuda.reset_peak_memory_stats()
+    s = BudgetSession(data, budget_j, device=device, seed=seed, meter=meter, log_fn=log)
+    with s:
+        final = strat.execute(s)
+    rep = s.report
+    test_acc = s.accuracy(final.model, "test", final.cfg.precision) if final else 0.0
+    val_acc = s.accuracy(final.model, "val", final.cfg.precision) if final else 0.0
+    return {
+        "strategy": strat.label,
+        "strategy_type": strat.name,
+        "adaptive": strat.adaptive,
+        "seed": seed,
+        "budget_j": budget_j,
+        "test_acc": test_acc,
+        "val_acc": val_acc,
+        "energy_j": rep.total_j,
+        "gpu_j": rep.gpu_j,
+        "cpu_j": rep.cpu_j,
+        "budget_used_frac": rep.total_j / budget_j,
+        "time_s": rep.elapsed_s,
+        "avg_power_w": rep.avg_power_w,
+        "gpu_util_mean": rep.gpu_util_mean,
+        "gpu_mem_peak_mb": rep.gpu_mem_peak_mb,
+        "torch_cuda_mem_peak_mb": (torch.cuda.max_memory_allocated() / 2**20) if device.startswith("cuda") else None,
+        "cpu_util_mean": rep.cpu_util_mean,
+        "rss_peak_mb": rep.rss_peak_mb,
+        "kwh": rep.kwh,
+        "co2_g": rep.co2_g,
+        "energy_sources": rep.sources,
+        "final_config": asdict(final.cfg) if final else None,
+        "samples_seen": final.samples_seen if final else 0,
+        "params": final.params if final else 0,
+        "mflops_per_sample": final.flops_per_sample / 1e6 if final else 0,
+        "curve": [asdict(p) for p in s.curve],
+        "events": s.events,
+        "notes": strat.notes,
+    }
