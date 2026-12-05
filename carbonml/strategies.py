@@ -237,20 +237,27 @@ class CarbonOptimizer(Strategy):
         """
         min_ep = self.params.get("min_probe_epochs", 0.5)
         steps = self.params.get("bench_steps", 10)
+        # benchmarking may use at most half of the exploration budget; candidates not
+        # reached by then are dropped (list order = priority), at least one is kept
+        bench_cap = self.params.get("bench_frac", 0.5) * explore_frac * s.budget_j
+        e0 = s.spent_j
         j_epoch = []
         for ru in runs:
+            if j_epoch and s.spent_j - e0 >= bench_cap:
+                break
             s.train(ru, epochs=steps / len(ru.loader), evaluate_at_end=False, phase="bench")
             j_epoch.append(ru.energy_j / max(ru.samples_seen, 1) * ru.loader.num_samples)
-        keep = len(runs)
+        keep = len(j_epoch)
         while keep > 2:
             rounds = math.ceil(math.log(keep, eta))
             slice_j = explore_frac * s.budget_j / (rounds * keep)
             if slice_j >= min_ep * float(np.median(j_epoch[:keep])):
                 break
             keep -= 1
+        keep = max(1, keep)
+        self.notes["candidates_kept"] = keep
         if keep < len(runs):
             s.event("candidates_trimmed", kept=keep, of=len(runs), budget_j=round(s.budget_j))
-        self.notes["candidates_kept"] = keep
         for ru in runs[keep:]:
             ru.model = ru.opt = None
         return runs[:keep]

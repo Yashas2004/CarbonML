@@ -211,7 +211,7 @@ def _j(j: float) -> str:
 
 def _save(fig, path):
     fig.tight_layout()
-    fig.savefig(path, facecolor="white")
+    fig.savefig(path, facecolor="white", bbox_inches="tight")
     plt.close(fig)
     return path
 

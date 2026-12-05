@@ -115,6 +115,9 @@ def test_carbon_opt_trims_candidates_on_small_budget(data):
     with BudgetSession(data, 30.0, device="cpu") as s:
         strat.execute(s)
     assert strat.notes["candidates_kept"] < len(cands)
+    # benchmarking is capped at half the exploration budget
+    bench = [e for e in s.events if e["kind"] == "candidates_trimmed"]
+    assert bench and s.report.total_j <= 30.0 * 1.1
     assert all(math.isfinite(p["val_acc_after_probe"]) for p in strat.notes["profile"])
 
 
