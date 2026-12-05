@@ -3,7 +3,8 @@
 Energy-budgeted training research project (PyTorch). Goal: best model quality under a fixed energy budget (joules).
 
 ## Commands
-- Install: `pip install -e ".[gpu,dev]"` (Mac/CPU: `pip install -e ".[dev]"`)
+- Install: `pip install -e ".[gpu,dev]"` (Mac/CPU: `pip install -e ".[dev]"`). Windows + NVIDIA: install torch/torchvision from `--index-url https://download.pytorch.org/whl/cu130` first, or torch is CPU-only and NVML is never used.
+- Always open text files with `encoding="utf-8"` (Windows defaults to cp1252).
 - Tests: `pytest -q` (~10 s, CPU, synthetic data). Run after every change.
 - Pipeline check: `carbonml run configs/smoke.yaml` (~1 min, CPU).
 - Real experiments: `carbonml run configs/cifar10_gpu.yaml` (GPU) or `configs/cifar10_cpu.yaml`.

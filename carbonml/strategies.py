@@ -121,6 +121,8 @@ class Progressive(Strategy):
             if cap <= 0:
                 continue
             s.train(self.current, energy_cap_j=cap if end_frac < 1.0 else None)
+            if self.current.diverged:
+                return
 
 
 def fit_saturating(e: np.ndarray, acc: np.ndarray):
@@ -163,6 +165,9 @@ class GreenStop(Strategy):
         while True:
             e0 = s.spent_j
             s.train(run, epochs=1.0)
+            if run.diverged:
+                s.event("green_stop_diverged")
+                return
             pts_e.append(s.spent_j)
             pts_a.append(run.last_val_acc)
             frac = s.spent_j / s.budget_j
@@ -256,7 +261,8 @@ class CarbonOptimizer(Strategy):
                         "params": ru.params,
                         "val_acc_after_probe": ru.last_val_acc,
                     })
-            ranked = sorted(alive, key=lambda i: runs[i].last_val_acc, reverse=True)
+            # diverged candidates rank last (val acc 0) and never survive if anything else does
+            ranked = sorted(alive, key=lambda i: (not runs[i].diverged, runs[i].last_val_acc), reverse=True)
             keep = max(1, len(alive) // eta)
             alive = ranked[:keep]
             s.event("halving_round", round=r, survivors=[runs[i].cfg.short() for i in alive])

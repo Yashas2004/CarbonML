@@ -47,6 +47,7 @@ class TrainConfig:
     warmup_steps: int = 100
     resolution: int | None = None  # train-time input size (progressive resizing); None = native
     label_smoothing: float = 0.0
+    grad_clip: float | None = 5.0  # max grad norm; guards high-LR probes against divergence
     channels_last: bool = False
     cpu_threads: int | None = None  # hardware knob on CPU
     compile: bool = False
@@ -93,6 +94,8 @@ class Run:
     last_loss: float = float("nan")
     flops_per_sample: int = 0
     params: int = 0
+    diverged: bool = False
+    j_per_step: float | None = None  # EMA of measured energy per optimizer step
 
 
 class BudgetExhausted(Exception):
@@ -117,7 +120,8 @@ class BudgetSession:
         device: str = "auto",
         seed: int = 0,
         meter: EnergyMeter | None = None,
-        check_every: int = 5,
+        check_every: int = 1,
+        safety_steps: float = 2.0,
         log_fn=None,
     ) -> None:
         self.device = resolve_device(device)
@@ -126,6 +130,10 @@ class BudgetSession:
         self.seed = seed
         self.meter = meter or EnergyMeter(device=self.device)
         self.check_every = check_every
+        # stop early enough that the next `check_every + safety_steps` steps (incl. GPU work
+        # already queued asynchronously) still fit in the budget
+        self.safety_steps = safety_steps
+        self._eval_j: float | None = None
         self.curve: list[CurvePoint] = []
         self.events: list[dict] = []
         self.log = log_fn or (lambda *a, **k: None)
@@ -256,6 +264,8 @@ class BudgetSession:
         ``linear_budget`` LR schedule decays over (defaults to the whole budget).
         """
         cfg = run.cfg
+        if run.diverged:
+            return run
         run.model.train()
         start_e = self.spent_j
         start_epochs = run.epochs_done
@@ -267,14 +277,21 @@ class BudgetSession:
         loss_acc, n_acc = 0.0, 0
         stop_reason = None
         while stop_reason is None:
+            last_check_e, last_check_step = self.spent_j, run.step
             for xb, yb in run.loader:
-                # budget checks are cheap (a lock + float add), but syncing the GPU is not,
-                # so only check every few steps
+                # Budget checks only read a float under a lock (no GPU sync), so they are
+                # cheap enough to do every step. The stop is *predictive*: it leaves room for
+                # the steps until the next check plus the GPU work already in flight.
                 if run.step % self.check_every == 0:
                     spent = self.spent_j
-                    if spent >= self.budget_j:
+                    if run.step > last_check_step:
+                        jps = (spent - last_check_e) / (run.step - last_check_step)
+                        run.j_per_step = jps if run.j_per_step is None else 0.8 * run.j_per_step + 0.2 * jps
+                    last_check_e, last_check_step = spent, run.step
+                    margin = (run.j_per_step or 0.0) * (self.check_every + self.safety_steps)
+                    if spent + margin >= self.budget_j:
                         stop_reason = "budget"
-                    elif energy_cap_j is not None and spent - start_e >= energy_cap_j:
+                    elif energy_cap_j is not None and spent + margin - start_e >= energy_cap_j:
                         stop_reason = "energy_cap"
                     if stop_reason:
                         break
@@ -288,16 +305,27 @@ class BudgetSession:
                 run.opt.zero_grad(set_to_none=True)
                 if run.scaler is not None:
                     run.scaler.scale(loss).backward()
+                    if cfg.grad_clip:
+                        run.scaler.unscale_(run.opt)
+                        nn.utils.clip_grad_norm_(run.model.parameters(), cfg.grad_clip)
                     run.scaler.step(run.opt)
                     run.scaler.update()
                 else:
                     loss.backward()
+                    if cfg.grad_clip:
+                        nn.utils.clip_grad_norm_(run.model.parameters(), cfg.grad_clip)
                     run.opt.step()
                 run.step += 1
                 run.samples_seen += len(yb)
                 run.epochs_done += 1.0 / steps_per_epoch
                 if run.step % 20 == 0:
-                    loss_acc += loss.item()
+                    lv = loss.item()
+                    if not math.isfinite(lv):
+                        run.diverged = True
+                        stop_reason = "diverged"
+                        self.event("diverged", config=cfg.short(), step=run.step)
+                        break
+                    loss_acc += lv
                     n_acc += 1
                 if epochs is not None and run.epochs_done - start_epochs >= epochs - 1e-9:
                     stop_reason = "epochs"
@@ -307,8 +335,11 @@ class BudgetSession:
             if n_acc:
                 run.last_loss = loss_acc / n_acc
                 loss_acc, n_acc = 0.0, 0
-            if stop_reason != "budget":
-                if self.spent_j >= self.budget_j:
+            if stop_reason == "diverged":
+                run.last_val_acc = 0.0
+            elif stop_reason != "budget":
+                # only evaluate if the (measured) cost of an eval pass still fits the budget
+                if self.spent_j + (self._eval_j or 0.0) >= self.budget_j:
                     stop_reason = "budget"
                 else:
                     # epoch boundary, end of an energy/epoch slice: refresh val accuracy
@@ -343,7 +374,10 @@ class BudgetSession:
     def evaluate(self, run: Run, phase: str = "train") -> float:
         """Validation accuracy (energy is charged to the budget). Logs a curve point."""
         # evaluate at the current training resolution (progressive resizing phases)
+        e0 = self.spent_j
         acc = self.accuracy(run.model, "val", run.cfg.precision, resolution=run.cfg.resolution)
+        self._sync()
+        self._eval_j = self.spent_j - e0
         run.last_val_acc = acc
         self.curve.append(
             CurvePoint(self.spent_j, self.elapsed_s, run.samples_seen, round(run.epochs_done, 3), acc,

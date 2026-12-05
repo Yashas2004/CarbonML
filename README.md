@@ -68,9 +68,12 @@ Knobs the optimizer can turn (`TrainConfig`): `arch` (`cnn`, `resnet8/14/20/32`,
 git clone https://github.com/Yashas2004/carbonml.git && cd carbonml
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[gpu,dev]"     # on a Mac or CPU-only machine: pip install -e ".[dev]"
+# Windows + NVIDIA: plain pip installs CPU-only PyTorch. Install the CUDA build first, e.g.
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+# then check: python -c "import torch; print(torch.cuda.is_available())"   -> True
 
 carbonml meter                          # which energy backends work on this machine?
-pytest -q                               # 15 tests, ~10 s on CPU
+pytest -q                               # 17 tests, ~10 s on CPU
 carbonml run configs/smoke.yaml         # whole pipeline on synthetic data, ~1 min on CPU
 ```
 
@@ -183,9 +186,13 @@ candidate) is in [`docs/figures/`](docs/figures/config_energy_profile.png).
   most containers, Colab's CPU) CPU energy is `(idle + util × (TDP − idle)) × time`.
   Those runs are marked `estimated` and `summary.md` says so. Use them to compare
   strategies on the same machine, not as absolute numbers.
-- **Budget overshoot.** The meter samples every 100 ms and the budget is checked
-  every few steps, so runs can overshoot by up to about one sampling interval
-  plus one validation pass (usually 1–5 % on short runs, less on long ones).
+- **Budget overshoot.** The stop is predictive: the meter extrapolates energy
+  since its last 100 ms sample, and training stops when the next few steps
+  (including GPU work already queued) would no longer fit. A validation pass is
+  skipped if its measured cost doesn't fit. Runs typically land at 98–100 % of budget.
+- **Divergence.** Gradients are clipped (`grad_clip`, default 5). A run whose
+  loss goes NaN/inf is stopped, logged as a `diverged` event and scores 0, so
+  `carbon_opt` never picks it.
 - **Successive-halving bias.** Equal-energy probes favour configs that learn
   fast early. `explore_frac` controls how much budget exploration may use.
   Learning-curve-aware ranking is on the roadmap.

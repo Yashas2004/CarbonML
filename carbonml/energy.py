@@ -192,6 +192,8 @@ class EnergyMeter:
         self._gpu_mem_peak = 0.0
         self._cpu_util: list[float] = []
         self._rss_peak = 0.0
+        self._last_power_w = 0.0
+        self._t_sample = None
 
     @property
     def is_estimated(self) -> bool:
@@ -237,6 +239,8 @@ class EnergyMeter:
         with self._lock:
             self._gpu_j += gpu_j
             self._cpu_j += cpu_j
+            self._last_power_w = (gpu_j + cpu_j) / dt if dt > 0 else self._last_power_w
+            self._t_sample = now
 
     def _loop(self) -> None:
         while not self._stop_evt.wait(self.interval_s):
@@ -260,10 +264,18 @@ class EnergyMeter:
             g, c = self._gpu_j, self._cpu_j
         return EnergySnapshot(g + c, g, c, time.perf_counter() - self._t0)
 
-    def joules(self) -> float:
-        """Cumulative energy since start(), in joules."""
+    def joules(self, extrapolate: bool = True) -> float:
+        """Cumulative energy since start(), in joules.
+
+        The sampler only updates every ``interval_s``. With ``extrapolate`` the
+        energy since the last sample is added at the last measured power, so a
+        budget check never lags the hardware by a full sampling interval.
+        """
         with self._lock:
-            return self._gpu_j + self._cpu_j
+            j = self._gpu_j + self._cpu_j
+            if extrapolate and self._t_sample is not None:
+                j += self._last_power_w * (time.perf_counter() - self._t_sample)
+            return j
 
     def stop(self) -> EnergyReport:
         self._stop_evt.set()

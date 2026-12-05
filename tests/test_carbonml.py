@@ -87,3 +87,22 @@ def test_run_experiment_end_to_end(tmp_path):
 
     assert plot_all(out)
     assert write_summary(out).exists()
+
+
+def test_budget_overshoot_is_small():
+    data = make_synthetic(n_train=2000, n_val=200, n_test=200)
+    base = TrainConfig(arch="cnn", width=0.5, batch_size=64, warmup_steps=5)
+    for budget in (60.0, 150.0):
+        strat = make_strategy("budget_lr", base)
+        with BudgetSession(data, budget, device="cpu") as s:
+            strat.execute(s)
+        assert s.report.total_j <= budget * 1.03, (budget, s.report.total_j)
+
+
+def test_divergence_is_detected_and_stops(data):
+    base = TrainConfig(arch="cnn", width=0.5, batch_size=64, lr=1e6, grad_clip=None, warmup_steps=1)
+    strat = make_strategy("green_stop", base)
+    with BudgetSession(data, 200.0, device="cpu") as s:
+        final = strat.execute(s)
+    assert final.diverged
+    assert any(e["kind"] == "diverged" for e in s.events)
