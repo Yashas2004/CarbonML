@@ -127,3 +127,49 @@ def test_short_probe_reports_finite_loss(data):
         run = s.new_run(base)
         s.train(run, epochs=3 / len(run.loader))  # 3 steps, fewer than the old 20-step logging interval
     assert math.isfinite(run.last_loss) and not run.diverged
+
+
+class _FakeNVML:
+    """Stand-in for pynvml: 50 W power sensor, energy counter running at 2x (a faulty counter)."""
+
+    class NVMLError(Exception):
+        pass
+
+    def __init__(self):
+        import time as _t
+
+        self._t = _t
+        self.t0 = _t.perf_counter()
+
+    def nvmlInit(self):
+        pass
+
+    def nvmlDeviceGetHandleByIndex(self, i):
+        return object()
+
+    def nvmlDeviceGetTotalEnergyConsumption(self, h):  # mJ
+        return int((self._t.perf_counter() - self.t0) * 100.0 * 1000)
+
+    def nvmlDeviceGetPowerUsage(self, h):  # mW
+        return 50_000
+
+    def nvmlDeviceGetUtilizationRates(self, h):
+        return type("U", (), {"gpu": 90})()
+
+    def nvmlDeviceGetMemoryInfo(self, h):
+        return type("M", (), {"used": 2**30})()
+
+
+@pytest.mark.parametrize("method,expected_w", [("counter", 100.0), ("power", 50.0)])
+def test_gpu_method_and_cross_check(monkeypatch, method, expected_w):
+    import time
+
+    import carbonml.energy as en
+
+    monkeypatch.setattr(en, "_HAS_NVML", True)
+    monkeypatch.setattr(en, "pynvml", _FakeNVML(), raising=False)
+    m = en.EnergyMeter(device="cuda", interval_s=0.02, include_cpu=False, gpu_method=method).start()
+    time.sleep(0.5)
+    rep = m.stop()
+    assert rep.gpu_j / rep.elapsed_s == pytest.approx(expected_w, rel=0.15)
+    assert rep.gpu_j_counter / rep.gpu_j_power == pytest.approx(2.0, rel=0.15)

@@ -10,6 +10,9 @@ carbon_intensity_g_per_kwh: 475     # set to your grid, e.g. India ~ 700
 # measured GPU energy alone, or set your CPU's real power (laptop ~35-55 W):
 # energy: {include_cpu: false}
 # energy: {cpu_tdp_w: 45}
+# If the summary's GPU cross-check shows the NVML energy counter disagreeing with the
+# power sensor (seen on some laptop GPUs), budget on the integrated power sensor:
+# energy: {gpu_method: power}
 base_config:
   arch: resnet20
   batch_size: 128

@@ -242,6 +242,20 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
             "`energy: {include_cpu: false}`.",
             "",
         ]
+    # GPU cross-check: NVML energy counter vs integrated power sensor
+    if {"gpu_j_counter", "gpu_j_power"} <= set(df.columns):
+        both = df.dropna(subset=["gpu_j_counter", "gpu_j_power"])
+        both = both[both.gpu_j_power > 0]
+        if len(both):
+            ratio = both.gpu_j_counter / both.gpu_j_power
+            bad = both[(ratio < 0.8) | (ratio > 1.25)]
+            lines += [f"GPU cross-check (energy counter / power sensor): median {ratio.median():.2f}, "
+                      f"range {ratio.min():.2f}-{ratio.max():.2f} over {len(both)} runs.", ""]
+            if len(bad):
+                lines += [f"> **Warning:** {len(bad)} run(s) where the two GPU readings disagree by more than "
+                          "25%: " + ", ".join(f"{r.strategy}@{_j(r.budget_j)} s{r.seed} ({c:.2f}x)"
+                                              for (_, r), c in zip(bad.iterrows(), ratio[bad.index])) + ". "
+                          "Their energy numbers are unreliable.", ""]
     lines += ["## Accuracy and resources per budget", "",
               "| strategy | budget | test acc | ± std | energy used | GPU / CPU | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]

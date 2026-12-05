@@ -63,6 +63,8 @@ class EnergyReport:
     cpu_util_mean: float
     rss_peak_mb: float
     sources: dict = field(default_factory=dict)
+    gpu_j_counter: float | None = None  # NVML energy counter total (diagnostic)
+    gpu_j_power: float | None = None  # integrated NVML power sensor total (diagnostic)
     kwh: float = 0.0
     co2_g: float = 0.0
 
@@ -131,7 +133,11 @@ class EnergyMeter:
         cpu_tdp_w: float | None = None,
         include_cpu: bool = True,
         carbon_intensity_g_per_kwh: float = DEFAULT_CARBON_INTENSITY_G_PER_KWH,
+        gpu_method: str = "counter",
     ) -> None:
+        if gpu_method not in ("counter", "power"):
+            raise ValueError("gpu_method must be 'counter' (NVML energy counter) or 'power' (integrate power sensor)")
+        self.gpu_method = gpu_method
         self.device = device
         self.interval_s = interval_s
         self.include_cpu = include_cpu
@@ -165,7 +171,7 @@ class EnergyMeter:
         self.sources = {
             "gpu": (
                 "nvml_energy_counter"
-                if self._gpu_energy_counter
+                if self._gpu_energy_counter and gpu_method == "counter"
                 else ("nvml_power_integration" if self._gpu is not None else "none")
             ),
             "cpu": (
@@ -189,6 +195,8 @@ class EnergyMeter:
         self._t0 = None
         self._t_last = None
         self._gpu_counter0 = None
+        self._gpu_j_counter = 0.0
+        self._gpu_j_power = 0.0
         self._gpu_util: list[float] = []
         self._gpu_mem_peak = 0.0
         self._cpu_util: list[float] = []
@@ -210,14 +218,20 @@ class EnergyMeter:
         gpu_j = cpu_j = 0.0
         if self._gpu is not None:
             try:
+                # Always integrate the power sensor; also read the energy counter when present.
+                # Both totals are reported so a misbehaving source is visible. `gpu_method`
+                # decides which one counts against the budget.
+                p_j = pynvml.nvmlDeviceGetPowerUsage(self._gpu) / 1000.0 * dt
+                self._gpu_j_power += p_j
+                c_j = None
                 if self._gpu_energy_counter:
                     mj = pynvml.nvmlDeviceGetTotalEnergyConsumption(self._gpu)
                     if self._gpu_counter0 is None:
                         self._gpu_counter0 = mj
-                    gpu_total = (mj - self._gpu_counter0) / 1000.0
-                    gpu_j = gpu_total - self._gpu_j
-                else:
-                    gpu_j = pynvml.nvmlDeviceGetPowerUsage(self._gpu) / 1000.0 * dt
+                    c_total = (mj - self._gpu_counter0) / 1000.0
+                    c_j = c_total - self._gpu_j_counter
+                    self._gpu_j_counter = c_total
+                gpu_j = c_j if (c_j is not None and self.gpu_method == "counter") else p_j
                 util = pynvml.nvmlDeviceGetUtilizationRates(self._gpu)
                 mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu)
                 self._gpu_util.append(float(util.gpu))
@@ -297,6 +311,8 @@ class EnergyMeter:
             cpu_util_mean=mean(self._cpu_util) or 0.0,
             rss_peak_mb=self._rss_peak,
             sources=dict(self.sources, estimated=self.is_estimated),
+            gpu_j_counter=self._gpu_j_counter if self._gpu_energy_counter else None,
+            gpu_j_power=self._gpu_j_power if self._gpu is not None else None,
             kwh=kwh,
             co2_g=kwh * self.carbon_intensity,
         )

@@ -188,6 +188,10 @@ the cheapest configs learn fastest early but plateau lower (see
 - **What is measured.** GPU energy is the whole board (NVML). CPU energy is the
   whole package (RAPL), so other processes on the machine are included. Close
   other heavy programs while running experiments. DRAM, fans and PSU losses are not counted.
+- **GPU cross-check.** Every run records two GPU totals: NVML's energy counter
+  and the integrated power sensor. `summary.md` reports their ratio and warns
+  when they disagree by more than 25 %. Some laptop GPUs have an energy counter
+  that intermittently reads ~2x; there, set `energy: {gpu_method: power}`.
 - **Estimated mode.** On machines without readable counters (macOS, Windows,
   most containers, Colab's CPU) CPU energy is `(idle + util × (TDP − idle)) × time`.
   Those runs are marked `estimated` and `summary.md` says so. Use them to compare

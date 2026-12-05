@@ -150,6 +150,8 @@ def run_one(data, strat, budget_j, seed, device, meter_kw=None, log=print) -> di
         "val_acc": val_acc,
         "energy_j": rep.total_j,
         "gpu_j": rep.gpu_j,
+        "gpu_j_counter": rep.gpu_j_counter,
+        "gpu_j_power": rep.gpu_j_power,
         "cpu_j": rep.cpu_j,
         "budget_used_frac": rep.total_j / budget_j,
         "time_s": rep.elapsed_s,
