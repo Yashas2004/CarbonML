@@ -141,8 +141,9 @@ class EnergyMeter:
         self._thread: threading.Thread | None = None
         self._proc = psutil.Process(os.getpid())
         self._ncores = psutil.cpu_count(logical=True) or 1
-        # Rough default: 15 W per physical core-equivalent at full load, capped.
-        self.cpu_tdp_w = cpu_tdp_w or min(15.0 * max(1, self._ncores // 2), 150.0)
+        # Rough default: ~8 W per physical core at full load, capped at 125 W
+        # (16-thread laptop -> 64 W). Set cpu_tdp_w to your CPU's real package power.
+        self.cpu_tdp_w = cpu_tdp_w or min(8.0 * max(1, self._ncores // 2), 125.0)
 
         # GPU backend
         self._gpu = None

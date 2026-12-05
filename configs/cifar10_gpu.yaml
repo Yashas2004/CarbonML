@@ -6,6 +6,10 @@ device: cuda
 seeds: [0, 1, 2]
 carbon_intensity_g_per_kwh: 475     # set to your grid, e.g. India ~ 700
 # gpu_power_limit_w: 150            # optional hardware knob, needs admin rights
+# Where the CPU energy is only estimated (Windows, macOS, containers), either budget on
+# measured GPU energy alone, or set your CPU's real power (laptop ~35-55 W):
+# energy: {include_cpu: false}
+# energy: {cpu_tdp_w: 45}
 base_config:
   arch: resnet20
   batch_size: 128

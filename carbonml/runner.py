@@ -37,9 +37,9 @@ def hardware_info(device: str) -> dict:
     return info
 
 
-def calibrate(data, base: TrainConfig, device: str, epochs: float = 1.0, log=print) -> dict:
+def calibrate(data, base: TrainConfig, device: str, epochs: float = 1.0, log=print, meter_kw=None) -> dict:
     """Measure joules for ``epochs`` of the base config (used to size budgets)."""
-    meter = EnergyMeter(device=device)
+    meter = EnergyMeter(device=device, **(meter_kw or {}))
     with BudgetSession(data, budget_j=float("inf"), device=device, meter=meter) as s:
         run = s.new_run(base.with_(schedule="constant"))
         # warm-up a few steps so cuDNN autotune / allocation isn't billed to the epoch
@@ -72,12 +72,23 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
     log(f"device={device} dataset={data.name} train={len(data.x_train)} val={len(data.x_val)} "
         f"test={len(data.x_test)} power_limit={power_status}")
 
+    # ---- meter options, e.g. energy: {include_cpu: false} for GPU-only budgets, or
+    # energy: {cpu_tdp_w: 45} to set the CPU power used by the estimate (laptops!)
+    meter_kw = dict(cfg.get("energy", {}))
+    if cfg.get("carbon_intensity_g_per_kwh"):
+        meter_kw["carbon_intensity_g_per_kwh"] = cfg["carbon_intensity_g_per_kwh"]
+
     # ---- budgets: absolute (kJ) or relative to measured J/epoch of the base config
     calib = None
     if "budgets_kj" in cfg:
         budgets = [b * 1000.0 for b in cfg["budgets_kj"]]
     else:
-        calib = calibrate(data, base, device, cfg.get("calibration_epochs", 1.0), log=log)
+        calib = calibrate(data, base, device, cfg.get("calibration_epochs", 1.0), log=log, meter_kw=meter_kw)
+        if calib["joules_per_epoch"] <= 0:
+            raise ValueError(
+                f"The meter measured 0 J (sources={calib['energy_sources']}). With energy.include_cpu: false "
+                "you need a GPU with NVML metering (pip install nvidia-ml-py, CUDA build of torch)."
+            )
         budgets = [k * calib["joules_per_epoch"] for k in cfg.get("budgets_epochs", [5, 10, 20])]
     meta = {
         "name": name,
@@ -97,7 +108,6 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
             r = json.loads(line)
             done.add((r["strategy"], round(r["budget_j"]), r["seed"]))
 
-    carbon = cfg.get("carbon_intensity_g_per_kwh")
     for budget in budgets:
         for spec in cfg["strategies"]:
             for seed in seeds:
@@ -107,7 +117,7 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
                     log(f"skip {key} (already in runs.jsonl)")
                     continue
                 log(f"\n=== {strat.label} | budget {_fmt_j(budget)} | seed {seed} ===")
-                rec = run_one(data, strat, budget, seed, device, carbon, log)
+                rec = run_one(data, strat, budget, seed, device, meter_kw, log)
                 with runs_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, default=float) + "\n")
                 log(f"=> test_acc={rec['test_acc']:.4f} energy={_fmt_j(rec['energy_j'])} "
@@ -119,10 +129,9 @@ def _fmt_j(j: float) -> str:
     return f"{j / 1000:.2f} kJ" if j >= 1000 else f"{j:.0f} J"
 
 
-def run_one(data, strat, budget_j, seed, device, carbon_intensity=None, log=print) -> dict:
+def run_one(data, strat, budget_j, seed, device, meter_kw=None, log=print) -> dict:
     torch.manual_seed(seed)
-    kw = {"carbon_intensity_g_per_kwh": carbon_intensity} if carbon_intensity else {}
-    meter = EnergyMeter(device=device, **kw)
+    meter = EnergyMeter(device=device, **(meter_kw or {}))
     if device.startswith("cuda"):
         torch.cuda.reset_peak_memory_stats()
     s = BudgetSession(data, budget_j, device=device, seed=seed, meter=meter, log_fn=log)

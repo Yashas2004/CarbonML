@@ -49,6 +49,8 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
         test_acc=("test_acc", "mean"),
         test_acc_std=("test_acc", "std"),
         energy_kj=("energy_j", lambda x: x.mean() / 1000),
+        gpu_kj=("gpu_j", lambda x: x.mean() / 1000),
+        cpu_kj=("cpu_j", lambda x: x.mean() / 1000),
         budget_used=("budget_used_frac", "mean"),
         time_s=("time_s", "mean"),
         gpu_util=("gpu_util_mean", "mean"),
@@ -217,13 +219,17 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
                   "no hardware counter (NVML / RAPL) was readable. Compare strategies with each "
                   "other, not with numbers from other machines.", ""]
     lines += ["## Accuracy and resources per budget", "",
-              "| strategy | budget | test acc | ± std | energy used | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| strategy | budget | test acc | ± std | energy used | GPU / CPU | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    cpu_tag = " (est.)" if any(
+        isinstance(src, dict) and src.get("cpu") == "estimated_tdp" for src in df.energy_sources
+    ) else ""
     fmt = lambda v, f: "-" if pd.isna(v) else format(v, f)
     for _, r in s.sort_values(["budget_kj", "strategy"]).iterrows():
         lines.append(
             f"| {r.strategy} | {_j(r.budget_j)} | {100 * r.test_acc:.2f}% | {fmt(100 * r.test_acc_std, '.2f')} "
-            f"| {_j(1000 * r.energy_kj)} | {100 * r.budget_used:.0f}% | {r.time_s:.0f} | {fmt(r.gpu_util, '.0f')} "
+            f"| {_j(1000 * r.energy_kj)} | {_j(1000 * r.gpu_kj)} / {_j(1000 * r.cpu_kj)}{cpu_tag} "
+            f"| {100 * r.budget_used:.0f}% | {r.time_s:.0f} | {fmt(r.gpu_util, '.0f')} "
             f"| {fmt(r.gpu_mem_mb, '.0f')} | {r.rss_mb:.0f} | {r.co2_g:.3g} |"
         )
     sav = energy_savings(df, reference)
