@@ -19,7 +19,7 @@ from .trainer import BudgetSession, TrainConfig, resolve_device
 
 
 def load_config(path: str | os.PathLike) -> dict:
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
@@ -88,12 +88,12 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
         "gpu_power_limit": power_status,
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
+    (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
 
     done = set()
     runs_path = out / "runs.jsonl"
     if runs_path.exists() and cfg.get("resume", True):
-        for line in runs_path.read_text().splitlines():
+        for line in runs_path.read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
             done.add((r["strategy"], round(r["budget_j"]), r["seed"]))
 
@@ -108,7 +108,7 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
                     continue
                 log(f"\n=== {strat.label} | budget {_fmt_j(budget)} | seed {seed} ===")
                 rec = run_one(data, strat, budget, seed, device, carbon, log)
-                with runs_path.open("a") as f:
+                with runs_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, default=float) + "\n")
                 log(f"=> test_acc={rec['test_acc']:.4f} energy={_fmt_j(rec['energy_j'])} "
                     f"({100 * rec['budget_used_frac']:.0f}% of budget) time={rec['time_s']:.0f}s")

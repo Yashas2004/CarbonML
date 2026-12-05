@@ -29,7 +29,7 @@ def _style():
 
 
 def load_runs(exp_dir: str | Path) -> pd.DataFrame:
-    rows = [json.loads(line) for line in Path(exp_dir, "runs.jsonl").read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in Path(exp_dir, "runs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     return pd.DataFrame(rows)
 
 
@@ -205,7 +205,7 @@ def _save(fig, path):
 def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
     exp_dir = Path(exp_dir)
     df = load_runs(exp_dir)
-    meta = json.loads((exp_dir / "meta.json").read_text()) if (exp_dir / "meta.json").exists() else {}
+    meta = json.loads((exp_dir / "meta.json").read_text(encoding="utf-8")) if (exp_dir / "meta.json").exists() else {}
     s = summarize(df)
     est = any(bool(src.get("estimated")) for src in df.energy_sources if isinstance(src, dict))
     lines = [f"# Results: {exp_dir.name}", ""]
@@ -238,5 +238,5 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
         lines += ["", "## Configs chosen by carbon_opt", ""] + [f"- `{w}`" for w in winners]
     lines += ["", "## Figures", ""] + [f"![{p.stem}](figures/{p.name})" for p in sorted((exp_dir / "figures").glob("*.png"))]
     out = exp_dir / "summary.md"
-    out.write_text("\n".join(lines) + "\n")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out

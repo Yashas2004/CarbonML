@@ -116,8 +116,63 @@ best accuracy**, and the percentage saved.
 
 ## Results
 
-> 🚧 Results for CIFAR-10 on a single GPU will go here: `figures/accuracy_vs_budget.png`,
-> `learning_curves.png` and the "energy to match the baseline" table from `summary.md`.
+CIFAR-10, ResNet-20 base config, config [`configs/cifar10_gpu_trim.yaml`](configs/cifar10_gpu_trim.yaml).
+
+**Hardware:** NVIDIA GeForce RTX 3050 6GB Laptop GPU, Intel Raptor Lake laptop CPU
+(10 threads), Windows 11, PyTorch 2.14.1 + CUDA 13.0. One epoch of the base config
+cost about 3.0 kJ and 41 s, so the budgets of 3, 6, 12 and 24 epochs are
+9.0, 18.1, 36.1 and 72.2 kJ.
+
+> **Read with care:** this is a **single seed** (no error bars) and a trimmed
+> grid (budgets up to 24 epochs instead of 36, 1 seed instead of 3) to fit about
+> 2.5 h on a laptop GPU. **Energy is partly estimated:** GPU energy (74 % of
+> the total) is measured with NVML's hardware counter; CPU energy (26 %) is
+> the utilisation × TDP estimate, because Windows exposes no RAPL counter.
+> Every run is therefore tagged `estimated`.
+
+![Test accuracy vs energy budget](docs/figures/accuracy_vs_budget.png)
+
+![Validation accuracy vs energy spent, 72 kJ budget](docs/figures/learning_curves.png)
+
+**Energy to match `static`** (within 0.5 pp of static's best test accuracy, 88.62 % at 72 kJ).
+Only the four budget points are checked, so "energy to target" is the smallest
+*budget* at which a strategy reached the target, not the exact crossing point.
+
+| strategy | target acc | energy to target | saving vs static |
+|---|---|---|---|
+| progressive | 88.12 % | 36.2 kJ | **50 %** |
+| budget_lr | 88.12 % | 72.3 kJ | 0 % |
+| green_stop | 88.12 % | 72.2 kJ | 0 % |
+| carbon_opt | 88.12 % | not reached (88.11 % at 72 kJ) | – |
+| static | 88.12 % | 72.3 kJ | 0 % (reference) |
+
+What these results show:
+
+- **`progressive` was the clear winner.** It had the best test accuracy at every
+  budget: 82.6 / 86.8 / 90.0 / 91.2 % against static's 71.8 / 76.8 / 83.0 / 88.6 %.
+  It reached static's 72 kJ accuracy with half the energy (90.0 % at 36 kJ). Its
+  lead is 1.7 pp or more at every budget, which is likely larger than seed-to-seed
+  noise, but that has not been tested with more seeds.
+- **The advantage shrinks as the budget grows.** Every adaptive strategy beats
+  static by 3–11 pp at the 9 and 18 kJ budgets. At 72 kJ, `budget_lr` and
+  `green_stop` are only about 1 pp ahead, within plausible single-seed noise,
+  and on the coarse budget grid they show **no measurable energy saving**. The
+  static baseline plans 30 epochs, so every budget here (≤ 24 epochs) cuts it
+  off mid-schedule. That handicaps static, and the gap would probably narrow
+  further with the omitted 36-epoch budget.
+- **`carbon_opt` did not help at larger budgets.** At 72 kJ it was the only
+  strategy below static (88.1 % vs 88.6 %). Its equal-energy probes favour models that
+  learn fast early, so it chose the small CNN at 9–36 kJ and ResNet-8 at 72 kJ,
+  never ResNet-20 or ResNet-32. It was second best at 9 kJ, where a small, fast
+  model is the right call. See [successive-halving bias](#measurement-notes-and-limitations).
+- **`green_stop` stopped early only once.** At 36 kJ it used 88 % of the budget
+  for 86.6 %, about level with `budget_lr` (86.7 %), so that run saved about
+  4.4 kJ at no accuracy cost. At the other budgets it spent everything.
+
+Full per-run table, including GPU utilisation, memory and gCO₂e, is in
+`results/cifar10_gpu_trim/summary.md` after running the config. The
+`config_energy_profile.png` figure (energy per sample of every `carbon_opt`
+candidate) is in [`docs/figures/`](docs/figures/config_energy_profile.png).
 
 ## Measurement notes and limitations
 

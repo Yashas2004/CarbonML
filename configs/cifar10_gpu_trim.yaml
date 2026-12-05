@@ -1,0 +1,36 @@
+# Trimmed copy of cifar10_gpu.yaml for an RTX 3050 Laptop (~42 s/epoch): 1 seed, budgets up to 24 epochs (~3 h).
+# CIFAR-10 on one GPU (Colab T4 ~2-4 h for everything; a 3090/4090/A100 much less).
+# This is the main experiment for the README results.
+name: cifar10_gpu_trim
+dataset: cifar10
+device: cuda
+seeds: [0]
+carbon_intensity_g_per_kwh: 475     # set to your grid, e.g. India ~ 700
+# gpu_power_limit_w: 150            # optional hardware knob, needs admin rights
+base_config:
+  arch: resnet20
+  batch_size: 128
+  precision: fp32
+  lr: 0.1
+  epochs: 30
+  channels_last: true
+budgets_epochs: [3, 6, 12, 24]
+strategies:
+  - static
+  - budget_lr
+  - progressive
+  - green_stop
+  - name: carbon_opt
+    explore_frac: 0.25
+    # default candidate grid (see strategies.DEFAULT_CANDIDATES) plus fp16:
+    candidates:
+      - {arch: cnn}
+      - {arch: resnet8}
+      - {arch: resnet20}
+      - {arch: resnet20, width: 0.5}
+      - {arch: resnet32}
+      - {arch: mobilenet}
+      - {arch: resnet20, precision: fp16}
+      - {arch: resnet20, precision: fp16, batch_size: 256}
+      - {arch: resnet32, precision: fp16, batch_size: 256}
+      - {arch: resnet20, precision: fp16, resolution: 24}
