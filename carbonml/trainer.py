@@ -134,6 +134,7 @@ class BudgetSession:
         # already queued asynchronously) still fit in the budget
         self.safety_steps = safety_steps
         self._eval_j: float | None = None
+        self._default_threads = torch.get_num_threads()
         self.curve: list[CurvePoint] = []
         self.events: list[dict] = []
         self.log = log_fn or (lambda *a, **k: None)
@@ -256,6 +257,7 @@ class BudgetSession:
         schedule_offset_j: float = 0.0,
         eval_every_epochs: float = 1.0,
         phase: str = "train",
+        evaluate_at_end: bool = True,
     ) -> Run:
         """Train ``run`` until ``epochs`` more epochs, ``energy_cap_j`` more joules,
         or the session budget - whichever first. Raises BudgetExhausted at budget end.
@@ -266,6 +268,8 @@ class BudgetSession:
         cfg = run.cfg
         if run.diverged:
             return run
+        if self.device == "cpu":  # thread count is process-global: re-apply per run
+            torch.set_num_threads(cfg.cpu_threads or self._default_threads)
         run.model.train()
         start_e = self.spent_j
         start_epochs = run.epochs_done
@@ -274,7 +278,10 @@ class BudgetSession:
         next_eval = run.epochs_done + eval_every_epochs
         amp_ctx = _autocast(cfg.precision, self.device)
         crit = nn.CrossEntropyLoss(label_smoothing=cfg.label_smoothing)
-        loss_acc, n_acc = 0.0, 0
+        # running loss kept on-device (no per-step GPU sync); every step counts, so short
+        # probes still report a real loss instead of NaN
+        loss_sum = torch.zeros((), device=self.device)
+        n_acc = 0
         stop_reason = None
         while stop_reason is None:
             last_check_e, last_check_step = self.spent_j, run.step
@@ -318,29 +325,33 @@ class BudgetSession:
                 run.step += 1
                 run.samples_seen += len(yb)
                 run.epochs_done += 1.0 / steps_per_epoch
-                if run.step % 20 == 0:
-                    lv = loss.item()
-                    if not math.isfinite(lv):
-                        run.diverged = True
-                        stop_reason = "diverged"
-                        self.event("diverged", config=cfg.short(), step=run.step)
-                        break
-                    loss_acc += lv
-                    n_acc += 1
+                loss_sum += loss.detach().float()
+                n_acc += 1
+                if run.step % 20 == 0 and not math.isfinite(loss_sum.item()):
+                    stop_reason = "diverged"
+                    break
                 if epochs is not None and run.epochs_done - start_epochs >= epochs - 1e-9:
                     stop_reason = "epochs"
                     break
                 if run.epochs_done >= next_eval - 1e-9:
                     break  # evaluate at epoch boundary
             if n_acc:
-                run.last_loss = loss_acc / n_acc
-                loss_acc, n_acc = 0.0, 0
+                run.last_loss = loss_sum.item() / n_acc
+                loss_sum.zero_()
+                n_acc = 0
+                if not math.isfinite(run.last_loss) and stop_reason != "budget":
+                    stop_reason = "diverged"
+            if stop_reason == "diverged" and not run.diverged:
+                run.diverged = True
+                self.event("diverged", config=cfg.short(), step=run.step)
             if stop_reason == "diverged":
                 run.last_val_acc = 0.0
             elif stop_reason != "budget":
                 # only evaluate if the (measured) cost of an eval pass still fits the budget
                 if self.spent_j + (self._eval_j or 0.0) >= self.budget_j:
                     stop_reason = "budget"
+                elif stop_reason is not None and not evaluate_at_end:
+                    pass  # e.g. a micro-benchmark slice: no validation pass needed
                 else:
                     # epoch boundary, end of an energy/epoch slice: refresh val accuracy
                     self.evaluate(run, phase=phase)

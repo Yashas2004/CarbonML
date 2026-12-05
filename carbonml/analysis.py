@@ -184,7 +184,19 @@ def plot_all(exp_dir: str | Path) -> list[Path]:
         for y, v in enumerate(1000 * p.j_per_sample):
             ax.text(v, y, f" {v:.2f}", va="center", fontsize=8, color=TEXT)
         ax.invert_yaxis()
-        ax.set_xlabel("Measured energy per training sample (mJ)")
+        srcs = [x for x in df.energy_sources if isinstance(x, dict)]
+        gpu_meas = srcs and all(str(x.get("gpu", "")).startswith("nvml") for x in srcs)
+        cpu_est = any(x.get("cpu") == "estimated_tdp" for x in srcs)
+        cpu_off = srcs and all(x.get("cpu") == "none" for x in srcs)
+        if gpu_meas and cpu_off:
+            how = "GPU, measured"
+        elif gpu_meas and cpu_est:
+            how = "GPU measured + CPU estimated"
+        elif cpu_est:
+            how = "estimated"
+        else:
+            how = "measured"
+        ax.set_xlabel(f"Energy per training sample (mJ; {how})")
         ax.set_title("Candidate configs profiled by carbon_opt")
         ax.grid(axis="y", visible=False)
         paths.append(_save(fig, figdir / "config_energy_profile.png"))
@@ -215,9 +227,20 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
     if hw:
         lines += [f"Hardware: `{hw.get('gpu') or hw.get('cpu')}` on `{hw.get('device')}`, torch {hw.get('torch')}", ""]
     if est:
-        lines += ["> **Note:** some energy numbers are *estimated* from CPU utilisation x TDP because "
-                  "no hardware counter (NVML / RAPL) was readable. Compare strategies with each "
-                  "other, not with numbers from other machines.", ""]
+        srcs = [src for src in df.energy_sources if isinstance(src, dict)]
+        gpu_src = sorted({src.get("gpu", "none") for src in srcs})
+        cpu_src = sorted({src.get("cpu", "none") for src in srcs})
+        measured_gpu = all(g.startswith("nvml") for g in gpu_src)
+        share = df.cpu_j.sum() / max(df.energy_j.sum(), 1e-9)
+        lines += [
+            f"> **Energy sources:** GPU `{', '.join(gpu_src)}`, CPU `{', '.join(cpu_src)}`. "
+            + ("GPU energy is **measured** (NVML). " if measured_gpu else "")
+            + f"CPU energy ({100 * share:.0f}% of the total) is **estimated** from CPU utilisation x an "
+            "assumed TDP because no CPU counter (RAPL) was readable. Compare strategies with each other "
+            "on this machine, not with numbers from other machines; for fully measured budgets set "
+            "`energy: {include_cpu: false}`.",
+            "",
+        ]
     lines += ["## Accuracy and resources per budget", "",
               "| strategy | budget | test acc | ± std | energy used | GPU / CPU | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]

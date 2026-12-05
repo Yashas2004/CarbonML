@@ -106,3 +106,21 @@ def test_divergence_is_detected_and_stops(data):
         final = strat.execute(s)
     assert final.diverged
     assert any(e["kind"] == "diverged" for e in s.events)
+
+
+def test_carbon_opt_trims_candidates_on_small_budget(data):
+    base = TrainConfig(arch="cnn", width=0.25, batch_size=64, warmup_steps=5)
+    cands = [{"arch": "cnn", "width": w} for w in (0.25, 0.5, 0.75, 1.0, 1.25, 1.5)]
+    strat = make_strategy({"name": "carbon_opt", "candidates": cands, "min_probe_epochs": 1.0}, base)
+    with BudgetSession(data, 30.0, device="cpu") as s:
+        strat.execute(s)
+    assert strat.notes["candidates_kept"] < len(cands)
+    assert all(math.isfinite(p["val_acc_after_probe"]) for p in strat.notes["profile"])
+
+
+def test_short_probe_reports_finite_loss(data):
+    base = TrainConfig(arch="cnn", width=0.25, batch_size=64, warmup_steps=5)
+    with BudgetSession(data, 1e9, device="cpu") as s:
+        run = s.new_run(base)
+        s.train(run, epochs=3 / len(run.loader))  # 3 steps, fewer than the old 20-step logging interval
+    assert math.isfinite(run.last_loss) and not run.diverged

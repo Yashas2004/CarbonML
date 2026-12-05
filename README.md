@@ -194,7 +194,9 @@ candidate) is in [`docs/figures/`](docs/figures/config_energy_profile.png).
   loss goes NaN/inf is stopped, logged as a `diverged` event and scores 0, so
   `carbon_opt` never picks it.
 - **Successive-halving bias.** Equal-energy probes favour configs that learn
-  fast early. `explore_frac` controls how much budget exploration may use.
+  fast early. `explore_frac` controls how much budget exploration may use. On small budgets
+  `carbon_opt` micro-benchmarks every candidate and keeps only as many (in list
+  order, so list them by priority) as can each get `min_probe_epochs` of training.
   Learning-curve-aware ranking is on the roadmap.
 
 ## Project layout

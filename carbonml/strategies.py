@@ -227,6 +227,34 @@ class CarbonOptimizer(Strategy):
     name = "carbon_opt"
     adaptive = True
 
+    def _fit_candidates_to_budget(self, s, runs, eta, explore_frac):
+        """Small budgets can't afford meaningful probes of many candidates.
+
+        Micro-benchmark every candidate for ``bench_steps`` steps (charged to the
+        budget, and kept as training) to measure its joules per epoch, then keep
+        the first n candidates (list order = priority) such that each first-round
+        probe still gets at least ``min_probe_epochs`` of the median candidate's epoch.
+        """
+        min_ep = self.params.get("min_probe_epochs", 0.5)
+        steps = self.params.get("bench_steps", 10)
+        j_epoch = []
+        for ru in runs:
+            s.train(ru, epochs=steps / len(ru.loader), evaluate_at_end=False, phase="bench")
+            j_epoch.append(ru.energy_j / max(ru.samples_seen, 1) * ru.loader.num_samples)
+        keep = len(runs)
+        while keep > 2:
+            rounds = math.ceil(math.log(keep, eta))
+            slice_j = explore_frac * s.budget_j / (rounds * keep)
+            if slice_j >= min_ep * float(np.median(j_epoch[:keep])):
+                break
+            keep -= 1
+        if keep < len(runs):
+            s.event("candidates_trimmed", kept=keep, of=len(runs), budget_j=round(s.budget_j))
+        self.notes["candidates_kept"] = keep
+        for ru in runs[keep:]:
+            ru.model = ru.opt = None
+        return runs[:keep]
+
     def run(self, s):
         cands = self.params.get("candidates", DEFAULT_CANDIDATES)
         eta = self.params.get("eta", 2)
@@ -239,11 +267,13 @@ class CarbonOptimizer(Strategy):
                 raise ValueError(f"unknown TrainConfig fields in candidate {c}: {bad}")
             configs.append(self.base.with_(schedule="constant", **c))
 
-        n = len(configs)
-        rounds = max(1, math.ceil(math.log(n, eta)))
+        runs = [s.new_run(c) for c in configs]
+        self.current = runs[0]
+        runs = self._fit_candidates_to_budget(s, runs, eta, explore_frac)
+        n = len(runs)
+        rounds = max(1, math.ceil(math.log(n, eta))) if n > 1 else 1
         # energy per round is equal: n*slice0 = (n/eta)*(slice0*eta) = ...
         slice_j = explore_frac * s.budget_j / (rounds * n)
-        runs = [s.new_run(c) for c in configs]
         self.notes["profile"] = []
         alive = list(range(n))
         for r in range(rounds):
@@ -269,7 +299,6 @@ class CarbonOptimizer(Strategy):
             slice_j *= eta
             if len(alive) == 1:
                 break
-        # free memory of losers
         win = runs[alive[0]]
         for i, ru in enumerate(runs):
             if i != alive[0]:
