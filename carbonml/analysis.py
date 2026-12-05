@@ -196,7 +196,8 @@ def plot_all(exp_dir: str | Path) -> list[Path]:
             how = "estimated"
         else:
             how = "measured"
-        ax.set_xlabel(f"Energy per training sample (mJ; {how})")
+        # two lines: the one-line label is wider than the figure and gets cropped
+        ax.set_xlabel(f"Energy per training sample (mJ)\n{how}")
         ax.set_title("Candidate configs profiled by carbon_opt")
         ax.grid(axis="y", visible=False)
         paths.append(_save(fig, figdir / "config_energy_profile.png"))
