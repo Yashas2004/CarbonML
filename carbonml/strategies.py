@@ -241,6 +241,9 @@ class CarbonOptimizer(Strategy):
         # reached by then are dropped (list order = priority), at least one is kept
         bench_cap = self.params.get("bench_frac", 0.5) * explore_frac * s.budget_j
         e0 = s.spent_j
+        # if the budget runs out during benchmarking, the submitted model is the first
+        # candidate; record that so the note exists either way
+        self.notes["candidates_kept"] = 1
         j_epoch = []
         for ru in runs:
             if j_epoch and s.spent_j - e0 >= bench_cap:

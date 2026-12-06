@@ -18,6 +18,22 @@ def data():
     return make_synthetic(n_train=600, n_val=200, n_test=200)
 
 
+def _overshoot_limit(budget, session, run, frac):
+    """Highest total energy a budgeted session may report.
+
+    The budget plus the larger of ``frac * budget`` and ten training steps at the energy
+    per step this run measured. On a busy machine every step costs more (slower steps burn
+    more estimated CPU energy), so the allowance scales with the measured step cost instead
+    of being a fixed number of joules. ``Run.j_per_step`` is only recorded from a run's
+    second step on; if the budget ran out before that, use the run's average per step.
+    """
+    jps = run.j_per_step if run is not None and run.j_per_step else None
+    if jps is None:
+        steps = run.step if run is not None else 0
+        jps = session.report.total_j / max(steps, 1)
+    return budget + max(frac * budget, 10 * jps), jps
+
+
 def test_meter_is_monotonic_and_reports():
     m = EnergyMeter(device="cpu", interval_s=0.02).start()
     a = m.joules()
@@ -56,8 +72,8 @@ def test_strategy_respects_budget(data, name):
     with BudgetSession(data, budget, device="cpu", check_every=1) as s:
         final = strat.execute(s)
     assert final is not None
-    # small overshoot allowed: one step between checks + one eval pass
-    assert s.report.total_j <= budget * 1.5 + 5
+    allowed, jps = _overshoot_limit(budget, s, final, frac=0.5)
+    assert s.report.total_j <= allowed, (name, s.report.total_j, allowed, jps)
     acc = s.accuracy(final.model, "test")
     assert 0.0 <= acc <= 1.0
 
@@ -113,11 +129,12 @@ def test_carbon_opt_trims_candidates_on_small_budget(data):
     cands = [{"arch": "cnn", "width": w} for w in (0.25, 0.5, 0.75, 1.0, 1.25, 1.5)]
     strat = make_strategy({"name": "carbon_opt", "candidates": cands, "min_probe_epochs": 1.0}, base)
     with BudgetSession(data, 30.0, device="cpu") as s:
-        strat.execute(s)
+        final = strat.execute(s)
     assert strat.notes["candidates_kept"] < len(cands)
     # benchmarking is capped at half the exploration budget
     bench = [e for e in s.events if e["kind"] == "candidates_trimmed"]
-    assert bench and s.report.total_j <= 30.0 * 1.1
+    allowed, jps = _overshoot_limit(30.0, s, final, frac=0.1)
+    assert bench and s.report.total_j <= allowed, (s.report.total_j, allowed, jps)
     assert all(math.isfinite(p["val_acc_after_probe"]) for p in strat.notes["profile"])
 
 

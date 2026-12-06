@@ -171,7 +171,8 @@ def plot_all(exp_dir: str | Path) -> list[Path]:
     ax.set_xlabel(f"Energy budget ({unit})")
     ax.set_ylabel("Budget used (%)")
     ax.set_title("How much of the budget each strategy spends")
-    ax.legend(fontsize=8, ncol=min(3, len(labels)))
+    # legend outside the axes, on the right: inside it covers the 100 % bars
+    ax.legend(fontsize=8, loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
     ax.grid(axis="x", visible=False)
     paths.append(_save(fig, figdir / "budget_used.png"))
 
