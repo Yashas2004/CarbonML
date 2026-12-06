@@ -1,0 +1,38 @@
+# v2 of cifar10_gpu_trim.yaml: GPU-only energy from the integrated NVML power sensor (the energy counter read ~2x on this laptop), 2 seeds, fixed kJ budgets, plus static_e20.
+# CIFAR-10 on one GPU (Colab T4 ~2-4 h for everything; a 3090/4090/A100 much less).
+# This is the main experiment for the README results.
+name: cifar10_gpu_v2
+dataset: cifar10
+device: cuda
+seeds: [0, 1]
+energy: {include_cpu: false, gpu_method: power}
+carbon_intensity_g_per_kwh: 475     # set to your grid, e.g. India ~ 700
+# gpu_power_limit_w: 150            # optional hardware knob, needs admin rights
+base_config:
+  arch: resnet20
+  batch_size: 128
+  precision: fp32
+  lr: 0.1
+  epochs: 30
+  channels_last: true
+budgets_kj: [8, 16, 32, 64]
+strategies:
+  - {name: static, label: static_e20, config: {epochs: 20}}
+  - static
+  - budget_lr
+  - progressive
+  - green_stop
+  - name: carbon_opt
+    explore_frac: 0.25
+    # default candidate grid (see strategies.DEFAULT_CANDIDATES) plus fp16:
+    candidates:
+      - {arch: cnn}
+      - {arch: resnet8}
+      - {arch: resnet20}
+      - {arch: resnet20, width: 0.5}
+      - {arch: resnet32}
+      - {arch: mobilenet}
+      - {arch: resnet20, precision: fp16}
+      - {arch: resnet20, precision: fp16, batch_size: 256}
+      - {arch: resnet32, precision: fp16, batch_size: 256}
+      - {arch: resnet20, precision: fp16, resolution: 24}

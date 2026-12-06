@@ -119,69 +119,74 @@ best accuracy**, and the percentage saved.
 
 ## Results
 
-CIFAR-10, ResNet-20 base config, config [`configs/cifar10_gpu_trim.yaml`](configs/cifar10_gpu_trim.yaml).
+**Setup.** CIFAR-10, ResNet-20 base config, NVIDIA GeForce RTX 3050 6GB Laptop GPU,
+2 seeds, energy budgets of 8, 16, 32 and 64 kJ
+([`configs/cifar10_gpu_v2.yaml`](configs/cifar10_gpu_v2.yaml)). Budgets count **GPU
+energy only**, measured by integrating NVML's power sensor (`energy: {include_cpu: false,
+gpu_method: power}`). CPU, RAM and the rest of the machine are not counted. All 48
+runs are fully measured; none are estimated.
 
-**Hardware:** NVIDIA GeForce RTX 3050 6GB Laptop GPU, Intel Raptor Lake laptop CPU
-(10 threads), Windows 11, PyTorch 2.14.1 + CUDA 13.0. One epoch of the base config
-cost about 3.0 kJ and 41 s, so the budgets of 3, 6, 12 and 24 epochs are
-9.0, 18.1, 36.1 and 72.2 kJ.
+**Headline.** `progressive` at **32 kJ** reaches **90.08 ± 0.12 %**. That matches the
+best baseline at **64 kJ** (`budget_lr`, 90.05 %) and beats `static` (89.85 %) and
+`static_e20` (89.06 %) at 64 kJ: the same quality for half the GPU energy. Against
+the strongest fixed-schedule baseline, `progressive` needs **35 % less energy than
+`static_e20`** to come within 0.5 points of `static_e20`'s best accuracy (32.0 kJ vs 49.3 kJ).
 
-> **Read with care:** this is a **single seed** (no error bars) and a trimmed
-> grid (budgets up to 24 epochs instead of 36, 1 seed instead of 3) to fit about
-> 2.5 h on a laptop GPU. **Energy is partly estimated:** GPU energy (74 % of
-> the total) is measured with NVML's hardware counter; CPU energy (26 %) is
-> the utilisation × TDP estimate, because Windows exposes no RAPL counter.
-> Every run is therefore tagged `estimated`.
+**Test accuracy (%), mean ± std over 2 seeds**
+
+| strategy | 8 kJ | 16 kJ | 32 kJ | 64 kJ |
+|---|---|---|---|---|
+| static (30 planned epochs) | 71.69 ± 0.08 | 76.61 ± 2.09 | 82.28 ± 2.14 | 89.85 ± 0.09 |
+| static_e20 (20 planned epochs) | 70.63 ± 1.46 | 78.75 ± 0.59 | 85.78 ± 0.18 | 89.06 ± 0.12 |
+| budget_lr | 76.70 ± 0.35 | 83.69 ± 0.89 | 87.62 ± 0.34 | 90.05 ± 0.02 |
+| progressive | **82.86 ± 0.62** | **87.58 ± 0.07** | **90.08 ± 0.12** | **91.60 ± 0.07** |
+| green_stop | 77.64 ± 0.55 | 83.38 ± 0.49 | 87.17 ± 0.73 | 89.68 ± 0.34 |
+| carbon_opt | 78.81 ± 0.13 | 83.03 ± 0.55 | 85.11 ± 0.16 | 86.36 ± 0.13 |
+
+Energy used, time, GPU utilisation and memory per run are in the full table in
+`results/cifar10_gpu_v2/summary.md`, which `carbonml run configs/cifar10_gpu_v2.yaml`
+generates (about 7 h on this GPU; `results/` is not committed).
 
 ![Test accuracy vs energy budget](docs/figures/accuracy_vs_budget.png)
 
-![Validation accuracy vs energy spent, 72 kJ budget](docs/figures/learning_curves.png)
+![Validation accuracy vs energy spent, 64 kJ budget](docs/figures/learning_curves.png)
 
-**Energy to match `static`** (within 0.5 pp of static's best test accuracy, 88.62 % at 72 kJ).
-Only the four budget points are checked, so "energy to target" is the smallest
-*budget* at which a strategy reached the target, not the exact crossing point.
+![Share of the budget each strategy spends](docs/figures/budget_used.png)
 
-| strategy | target acc | energy to target | saving vs static |
+**Energy to match `static_e20`** (within 0.5 points of its best accuracy, 89.06 %).
+Only the four budget points are checked, so this is the energy used at the smallest
+budget where a strategy reached the target, not the exact crossing point.
+
+| strategy | target acc | energy to target | saving vs static_e20 |
 |---|---|---|---|
-| progressive | 88.12 % | 36.2 kJ | **50 %** |
-| budget_lr | 88.12 % | 72.3 kJ | 0 % |
-| green_stop | 88.12 % | 72.2 kJ | 0 % |
-| carbon_opt | 88.12 % | not reached (88.11 % at 72 kJ) | – |
-| static | 88.12 % | 72.3 kJ | 0 % (reference) |
+| progressive | 88.56 % | 32.0 kJ | **35 %** |
+| static_e20 | 88.56 % | 49.3 kJ | 0 % (reference) |
+| green_stop | 88.56 % | 59.0 kJ | −20 % |
+| budget_lr | 88.56 % | 64.0 kJ | −30 % |
+| static | 88.56 % | 64.0 kJ | −30 % |
+| carbon_opt | 88.56 % | not reached | – |
 
 What these results show:
 
-- **`progressive` was the clear winner.** It had the best test accuracy at every
-  budget: 82.6 / 86.8 / 90.0 / 91.2 % against static's 71.8 / 76.8 / 83.0 / 88.6 %.
-  It reached static's 72 kJ accuracy with half the energy (90.0 % at 36 kJ). Its
-  lead is 1.7 pp or more at every budget, which is likely larger than seed-to-seed
-  noise, but that has not been tested with more seeds.
-- **The advantage shrinks as the budget grows.** Every adaptive strategy beats
-  static by 3–11 pp at the 9 and 18 kJ budgets. At 72 kJ, `budget_lr` and
-  `green_stop` are only about 1 pp ahead, within plausible single-seed noise,
-  and on the coarse budget grid they show **no measurable energy saving**. The
-  static baseline plans 30 epochs, so every budget here (≤ 24 epochs) cuts it
-  off mid-schedule. That handicaps static, and the gap would probably narrow
-  further with the omitted 36-epoch budget.
-- **`carbon_opt` did not help at larger budgets.** At 72 kJ it was the only
-  strategy below static (88.1 % vs 88.6 %). Its equal-energy probes favour models that
-  learn fast early, so it chose the small CNN at 9–36 kJ and ResNet-8 at 72 kJ,
-  never ResNet-20 or ResNet-32. It was second best at 9 kJ, where a small, fast
-  model is the right call. See [successive-halving bias](#measurement-notes-and-limitations).
-- **`green_stop` stopped early only once.** At 36 kJ it used 88 % of the budget
-  for 86.6 %, about level with `budget_lr` (86.7 %), so that run saved about
-  4.4 kJ at no accuracy cost. At the other budgets it spent everything.
+- **`progressive` wins at every budget**, ahead of the next-best strategy by 4.1,
+  3.9, 2.5 and 1.5 points at 8, 16, 32 and 64 kJ, with seed-to-seed spread of
+  0.6 points or less.
+- **Fitting the schedule to the budget matters.** `static_e20` plans 20 epochs and
+  finishes its learning-rate schedule inside the budget at 64 kJ (using 77 % of it).
+  It beats the truncated 30-epoch `static` by 2.1 points at 16 kJ and 3.5 points at
+  32 kJ. At 64 kJ, `static` spends the whole budget and ends 0.8 points higher. Note
+  that `static` varies a lot between seeds at 16–32 kJ (std about 2.1).
+- **`green_stop` trades a little accuracy for energy.** At 32 and 64 kJ it stops at
+  89 % and 92 % of the budget (8–11 % less energy), about 0.4 points below `budget_lr`.
+- **`carbon_opt` did not work here.** It picked the small CNN in all 8 runs and is
+  last at 32 and 64 kJ. Equal-energy successive halving favours models that learn fast
+  early (see [Measurement notes](#measurement-notes-and-limitations)); a
+  learning-curve-aware ranking is the next step.
+- **`budget_lr` is roughly tied with `static` at 64 kJ** (90.05 vs 89.85 %), even
+  though it is 5–7 points ahead at 8–32 kJ.
 
-Full per-run table, including GPU utilisation, memory and gCO₂e, is in
-`results/cifar10_gpu_trim/summary.md` after running the config.
-
-Energy per training sample of every candidate `carbon_opt` profiled (GPU
-energy measured, CPU energy estimated; from short probes, so treat small
-differences as noise). Cheaper per sample is not the same as better per joule:
-the cheapest configs learn fastest early but plateau lower (see
-*Successive-halving bias* under [Measurement notes](#measurement-notes-and-limitations)).
-
-![Energy per training sample of carbon_opt's candidate configs](docs/figures/config_energy_profile.png)
+An earlier single-seed run (CPU energy partly estimated, budgets 9–72 kJ) showed the
+same ranking.
 
 ## Measurement notes and limitations
 
@@ -192,6 +197,10 @@ the cheapest configs learn fastest early but plateau lower (see
   and the integrated power sensor. `summary.md` reports their ratio and warns
   when they disagree by more than 25 %. Some laptop GPUs have an energy counter
   that intermittently reads ~2x; there, set `energy: {gpu_method: power}`.
+- **Counter vs power sensor on the RTX 3050 Laptop.** On this GPU the NVML energy
+  counter read about 2.07x the power sensor (median; range 2.00–2.30) in all 48 runs
+  of the v2 experiment. The power sensor matches `nvidia-smi`, so the counter was not
+  used: v2 budgets on the integrated power sensor.
 - **Estimated mode.** On machines without readable counters (macOS, Windows,
   most containers, Colab's CPU) CPU energy is `(idle + util × (TDP − idle)) × time`.
   Those runs are marked `estimated` and `summary.md` says so. Use them to compare
