@@ -23,6 +23,9 @@ Adaptive
 * ``carbon_opt_lc`` - carbon_opt, but candidates are ranked by the accuracy their
                     learning curve predicts at the energy they would get if they
                     won, not by their accuracy after a short probe.
+* ``carbon_opt_anneal`` - carbon_opt with probes that anneal the LR to zero over
+                    each slice, and a protected reference candidate that cannot
+                    be eliminated in round 0.
 
 Every strategy implements ``run(session)`` and keeps ``self.current`` pointing
 at the model it would submit if the budget ran out right now.
@@ -279,6 +282,18 @@ class CarbonOptimizer(Strategy):
         """Ranking score of a candidate after a round: its latest validation accuracy."""
         return run.last_val_acc
 
+    def _order_candidates(self, configs):
+        """Candidate order before benchmarking/trimming (list order = priority)."""
+        return configs
+
+    def _n_rounds(self, n, eta):
+        """Number of successive-halving rounds for ``n`` candidates."""
+        return max(1, math.ceil(math.log(n, eta))) if n > 1 else 1
+
+    def _select(self, r, ranked, keep, runs):
+        """Survivors of round ``r``: the ``keep`` best of ``ranked`` (best first)."""
+        return ranked[:keep]
+
     def run(self, s):
         cands = self.params.get("candidates", DEFAULT_CANDIDATES)
         eta = self.params.get("eta", 2)
@@ -291,12 +306,13 @@ class CarbonOptimizer(Strategy):
             if bad:
                 raise ValueError(f"unknown TrainConfig fields in candidate {c}: {bad}")
             configs.append(self.base.with_(schedule="constant", **c))
+        configs = self._order_candidates(configs)
 
         runs = [s.new_run(c) for c in configs]
         self.current = runs[0]
         runs = self._fit_candidates_to_budget(s, runs, eta, explore_frac)
         n = len(runs)
-        rounds = max(1, math.ceil(math.log(n, eta))) if n > 1 else 1
+        rounds = self._n_rounds(n, eta)
         # energy per round is equal: n*slice0 = (n/eta)*(slice0*eta) = ...
         slice_j = explore_frac * s.budget_j / (rounds * n)
         self.notes["profile"] = []
@@ -320,9 +336,10 @@ class CarbonOptimizer(Strategy):
             scores = {i: self._score(runs[i]) for i in alive}
             ranked = sorted(alive, key=lambda i: (not runs[i].diverged, scores[i]), reverse=True)
             keep = max(1, len(alive) // eta)
-            s.event("halving_round", round=r, survivors=[runs[i].cfg.short() for i in ranked[:keep]],
+            survivors = self._select(r, ranked, keep, runs)
+            s.event("halving_round", round=r, survivors=[runs[i].cfg.short() for i in survivors],
                     scores={runs[i].cfg.short(): round(float(scores[i]), 4) for i in ranked})
-            alive = ranked[:keep]
+            alive = survivors
             slice_j *= eta
             if len(alive) == 1:
                 break
@@ -414,6 +431,71 @@ class CarbonOptimizerLC(CarbonOptimizer):
             self.notes["lc_predictions"] = [
                 {k: v for k, v in p.items() if k != "_id"} for p in self.notes.get("lc_predictions", [])
             ]
+
+
+@register
+class CarbonOptimizerAnneal(CarbonOptimizer):
+    """carbon_opt with annealed probes and a protected reference candidate.
+
+    Plain probes run at a constant, high LR, which flatters models that learn fast
+    early: a deeper model's val accuracy mid-way through a high-LR phase says little
+    about where it ends up. Here every probe slice is trained with a linear-to-zero
+    LR over the slice (warm restart to the peak LR at the next slice), so each score
+    is the val accuracy of an *annealed* model for that energy. No curve fitting.
+
+    ``protect`` (default: the base config's arch) names the reference candidate: the
+    first candidate whose arch matches (or, for a dict, whose fields all match). It is
+    moved to the front of the candidate list, so budget trimming always keeps it, and
+    it gets a bye in round 0: it survives round 0 in addition to the usual survivors
+    and competes from round 1. Probe validations use the first ``probe_val_size``
+    (default 1000) validation images, as in carbon_opt_lc.
+    """
+
+    name = "carbon_opt_anneal"
+    adaptive = True
+
+    def _matches_protect(self, cfg):
+        spec = self.params.get("protect", self.base.arch)
+        if isinstance(spec, dict):
+            return all(getattr(cfg, k) == v for k, v in spec.items())
+        return cfg.arch == spec
+
+    def _order_candidates(self, configs):
+        self._protected_cfg = next((c for c in configs if self._matches_protect(c)), None)
+        if self._protected_cfg is None:
+            return configs
+        self.notes["protected"] = self._protected_cfg.short()
+        return [self._protected_cfg] + [c for c in configs if c is not self._protected_cfg]
+
+    def _protected_index(self, runs):
+        cfg = getattr(self, "_protected_cfg", None)
+        return next((i for i, ru in enumerate(runs) if cfg is not None and ru.cfg == cfg.with_(
+            schedule=ru.cfg.schedule)), None)
+
+    def _n_rounds(self, n, eta):
+        # simulate the halving with the round-0 bye so the last round leaves one winner
+        alive, rounds = n, 0
+        while alive > 1:
+            nxt = max(1, alive // eta)
+            if rounds == 0 and n > 1 and getattr(self, "_protected_cfg", None) is not None:
+                nxt = min(alive, nxt + 1)
+            alive, rounds = nxt, rounds + 1
+            if rounds > 50:  # pragma: no cover - guard against eta <= 1
+                break
+        return max(1, rounds)
+
+    def _select(self, r, ranked, keep, runs):
+        survivors = ranked[:keep]
+        p = self._protected_index(runs)
+        if r == 0 and p is not None and p in ranked and p not in survivors and not runs[p].diverged:
+            survivors = survivors + [p]  # bye: the reference competes from round 1
+        return survivors
+
+    def _probe(self, s, run, slice_j, r):
+        # linear-to-zero LR over this slice; the next slice restarts at the peak LR
+        run.cfg = run.cfg.with_(schedule="linear_budget")
+        s.train(run, energy_cap_j=slice_j, schedule_span_j=slice_j, schedule_offset_j=s.spent_j,
+                phase=f"probe{r}", eval_max_samples=self.params.get("probe_val_size", 1000))
 
 
 def make_strategy(spec: dict | str, base: TrainConfig) -> Strategy:

@@ -238,3 +238,61 @@ def test_carbon_opt_lc_records_predictions(data):
     assert all(len(p["points"]) >= 2 for p in preds)
     rounds = [e for e in s.events if e["kind"] == "halving_round"]
     assert rounds and all("scores" in e for e in rounds)
+
+
+def _record_lrs(run):
+    """Record the LR used at every optimizer step of ``run``."""
+    lrs, orig = [], run.opt.step
+
+    def step(*a, **k):
+        lrs.append(run.opt.param_groups[0]["lr"])
+        return orig(*a, **k)
+
+    run.opt.step = step
+    return lrs
+
+
+def test_carbon_opt_anneal_probe_anneals_lr_to_zero(data):
+    base = TrainConfig(arch="cnn", width=0.25, batch_size=32, warmup_steps=1)
+    strat = make_strategy({"name": "carbon_opt_anneal", "probe_val_size": 100}, base)
+    with BudgetSession(data, 1e9, device="cpu") as s:
+        run = s.new_run(base.with_(schedule="constant"))
+        peak = run.cfg.scaled_lr()
+        # measure J/step over enough steps for the meter (100 ms sampling) to have real samples
+        s.train(run, epochs=2.0, evaluate_at_end=False)
+        assert run.j_per_step and run.j_per_step > 0
+        slice_j = 60 * run.j_per_step
+        for _ in range(2):  # two slices: anneal, warm restart, anneal again
+            lrs = _record_lrs(run)
+            strat._probe(s, run, slice_j, r=0)
+            assert max(lrs) >= 0.7 * peak  # starts (again) near the peak LR
+            assert lrs[-1] <= 0.2 * peak  # ends close to zero
+            # decays over the slice. Not checked step by step: the schedule follows the energy
+            # meter, whose reading can step back slightly when a real sample replaces its
+            # extrapolation, which is visible on a slice this small.
+            q = max(1, len(lrs) // 4)
+            assert sum(lrs[-q:]) / q < 0.5 * sum(lrs[:q]) / q
+
+
+def test_carbon_opt_anneal_protected_survives_round_0(data):
+    from types import SimpleNamespace
+
+    base = TrainConfig(arch="resnet8", width=0.25, batch_size=64, warmup_steps=5)
+    cands = [{"arch": "cnn", "width": 0.5}, {"arch": "cnn", "width": 0.25}, {"arch": "resnet8", "width": 0.25}]
+    strat = make_strategy({"name": "carbon_opt_anneal", "candidates": cands, "min_probe_epochs": 0.0}, base)
+    # unit level: the protected candidate ranked last still survives round 0, not later rounds
+    configs = strat._order_candidates([base.with_(**c) for c in cands])
+    assert configs[0].arch == "resnet8" and strat.notes["protected"] == configs[0].short()
+    runs = [SimpleNamespace(cfg=c, diverged=False) for c in configs]
+    assert strat._select(0, [1, 2, 0], 1, runs) == [1, 0]
+    assert strat._select(1, [1, 0], 1, runs) == [1]
+    assert strat._n_rounds(3, 2) == 2  # 3 -> 1 + bye = 2 -> 1
+    # end to end on synthetic data
+    with BudgetSession(data, 100.0, device="cpu") as s:
+        strat2 = make_strategy({"name": "carbon_opt_anneal", "candidates": cands, "min_probe_epochs": 0.0,
+                                "probe_val_size": 100}, base)
+        final = strat2.execute(s)
+    assert final is not None
+    r0 = [e for e in s.events if e["kind"] == "halving_round" and e["round"] == 0]
+    assert r0 and strat2.notes["protected"] in r0[0]["survivors"]
+    assert "scores" in r0[0]
