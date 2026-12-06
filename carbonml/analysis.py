@@ -296,9 +296,15 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
         for _, r in sav.iterrows():
             lines.append(f"| {r.strategy} | {100 * r.target_acc:.2f}% | {_j(1000 * r.energy_to_target_kj)} "
                          f"| {fmt(100 * r.saving_vs_reference, '.0f')}{'%' if not pd.isna(r.saving_vs_reference) else ''} |")
-    winners = [n.get("winner") for n in df.get("notes", []) if isinstance(n, dict) and n.get("winner")]
-    if winners:
-        lines += ["", "## Configs chosen by carbon_opt", ""] + [f"- `{w}`" for w in winners]
+    picks = [(r.strategy, r.budget_j, r.seed, r.notes["winner"]) for r in df.itertuples()
+             if isinstance(getattr(r, "notes", None), dict) and r.notes.get("winner")]
+    if picks:
+        lines += ["", "## Configs chosen by the search strategies", ""]
+        for strat in sorted({p[0] for p in picks}):
+            if lines[-1]:
+                lines.append("")
+            lines += [f"- {strat} - {b / 1000:.3g} kJ s{seed}: `{w}`" if b >= 1000 else f"- {strat} - {b:.0f} J s{seed}: `{w}`"
+                      for _, b, seed, w in sorted(p for p in picks if p[0] == strat)]
     lines += ["", "## Figures", ""] + [f"![{p.stem}](figures/{p.name})" for p in sorted((exp_dir / "figures").glob("*.png"))]
     out = exp_dir / "summary.md"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

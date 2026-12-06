@@ -58,32 +58,34 @@ GPU cross-check (energy counter / power sensor): median 2.07, range 2.00-2.30 ov
 | static | 88.56% | 63.98 kJ | -30% |
 | static_e20 | 88.56% | 49.31 kJ | 0% |
 
-## Configs chosen by carbon_opt
+## Configs chosen by the search strategies
 
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `resnet8x1/bs128/fp32/data1`
-- `resnet8x1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
-- `resnet8x1/bs128/fp32/data1`
-- `cnnx1/bs128/fp32/data1`
+- carbon_opt - 8 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 8 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 16 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 16 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 32 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 32 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 64 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt - 64 kJ s1: `cnnx1/bs128/fp32/data1`
+
+- carbon_opt_anneal - 8 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 8 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 16 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 16 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 32 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 32 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt_anneal - 64 kJ s0: `resnet8x1/bs128/fp32/data1`
+- carbon_opt_anneal - 64 kJ s1: `cnnx1/bs128/fp32/data1`
+
+- carbon_opt_lc - 8 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_lc - 8 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt_lc - 16 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_lc - 16 kJ s1: `cnnx1/bs128/fp32/data1`
+- carbon_opt_lc - 32 kJ s0: `resnet8x1/bs128/fp32/data1`
+- carbon_opt_lc - 32 kJ s1: `resnet8x1/bs128/fp32/data1`
+- carbon_opt_lc - 64 kJ s0: `cnnx1/bs128/fp32/data1`
+- carbon_opt_lc - 64 kJ s1: `cnnx1/bs128/fp32/data1`
 
 ## Figures
 
