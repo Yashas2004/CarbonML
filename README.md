@@ -1,5 +1,9 @@
 # CarbonML ⚡🌱
 
+[![tests](https://github.com/Yashas2004/CarbonML/actions/workflows/tests.yml/badge.svg)](https://github.com/Yashas2004/CarbonML/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
 **What's the best model you can train with a fixed amount of energy?**
 
 Most training pipelines optimise for accuracy, wall-clock time or GPU utilisation.
@@ -22,6 +26,8 @@ Runs on a laptop CPU, a Mac (MPS), Google Colab or a single NVIDIA GPU.
 > - **Spending energy on architecture search did not pay off at these budgets:** all
 >   three `carbon_opt` variants finish last at 64 kJ and behind `progressive`,
 >   `budget_lr` and `green_stop` at 32 kJ.
+
+**Read the paper:** [docs/paper.md](docs/paper.md)
 
 ---
 
@@ -77,7 +83,7 @@ Knobs the optimizer can turn (`TrainConfig`): `arch` (`cnn`, `resnet8/14/20/32`,
 ## Quickstart
 
 ```bash
-git clone https://github.com/Yashas2004/carbonml.git && cd carbonml
+git clone https://github.com/Yashas2004/CarbonML.git && cd CarbonML
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[gpu,dev]"     # on a Mac or CPU-only machine: pip install -e ".[dev]"
 # Windows + NVIDIA: plain pip installs CPU-only PyTorch. Install the CUDA build first, e.g.
@@ -92,7 +98,8 @@ carbonml run configs/smoke.yaml         # whole pipeline on synthetic data, ~1 m
 Real experiments (CIFAR-10 downloads automatically to `./data`):
 
 ```bash
-carbonml run configs/cifar10_gpu.yaml   # single GPU / Colab: main experiment, 3 seeds
+carbonml run configs/cifar10_gpu_v2.yaml  # the Results below: GPU-only energy, 2 seeds (~9 h on an RTX 3050 Laptop)
+carbonml run configs/cifar10_gpu.yaml   # single GPU / Colab: 3 seeds, CPU+GPU energy
 carbonml run configs/cifar10_cpu.yaml   # CPU-only: smaller models and budgets
 carbonml plot results/cifar10_gpu       # rebuild figures + summary.md at any time
 ```
@@ -126,8 +133,9 @@ results/cifar10_gpu/
 ```
 
 The headline table in `summary.md` reports, for each strategy, the **least
-energy needed to come within 0.5 percentage points of the `static` baseline's
-best accuracy**, and the percentage saved.
+energy needed to come within 0.5 percentage points of a reference strategy's
+best accuracy**, and the percentage saved. The reference is `static` by default;
+choose another with `carbonml plot <dir> --reference static_e20`.
 
 ## Results
 
@@ -274,9 +282,9 @@ carbonml/
   runner.py       experiment grid, calibration, resumable JSONL logging
   analysis.py     figures + summary.md
   cli.py          `carbonml run | plot | calibrate | meter`
-configs/          smoke, cifar10_cpu, cifar10_gpu
+configs/          smoke, cifar10_cpu, cifar10_gpu, cifar10_gpu_v2 (README results)
 tests/            pytest suite (CPU, synthetic data)
-docs/             roadmap and Claude Code prompts
+docs/             paper draft, roadmap, figures, results summary, Claude Code prompts
 ```
 
 ## Adding a strategy
