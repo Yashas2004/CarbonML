@@ -227,6 +227,12 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
     hw = meta.get("hardware", {})
     if hw:
         lines += [f"Hardware: `{hw.get('gpu') or hw.get('cpu')}` on `{hw.get('device')}`, torch {hw.get('torch')}", ""]
+    if not est:
+        srcs0 = [x for x in df.energy_sources if isinstance(x, dict)]
+        g = sorted({x.get("gpu", "none") for x in srcs0})
+        c = sorted({x.get("cpu", "none") for x in srcs0})
+        scope = "GPU only; CPU, RAM and the rest of the machine are not counted" if c == ["none"] else f"CPU `{', '.join(c)}`"
+        lines += [f"> **Energy sources:** GPU `{', '.join(g)}`, all measured ({scope}).", ""]
     if est:
         srcs = [src for src in df.energy_sources if isinstance(src, dict)]
         gpu_src = sorted({src.get("gpu", "none") for src in srcs})
@@ -252,21 +258,33 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
             lines += [f"GPU cross-check (energy counter / power sensor): median {ratio.median():.2f}, "
                       f"range {ratio.min():.2f}-{ratio.max():.2f} over {len(both)} runs.", ""]
             if len(bad):
-                lines += [f"> **Warning:** {len(bad)} run(s) where the two GPU readings disagree by more than "
-                          "25%: " + ", ".join(f"{r.strategy}@{_j(r.budget_j)} s{r.seed} ({c:.2f}x)"
-                                              for (_, r), c in zip(bad.iterrows(), ratio[bad.index])) + ". "
-                          "Their energy numbers are unreliable.", ""]
+                # which reading did the bad runs budget on?
+                used = {(x or {}).get("gpu") for x in bad.energy_sources if isinstance(x, dict)}
+                runs_txt = ", ".join(f"{r.strategy}@{_j(r.budget_j)} s{r.seed} ({c:.2f}x)"
+                                     for (_, r), c in zip(bad.iterrows(), ratio[bad.index]))
+                if len(bad) > 8:
+                    runs_txt = f"all {len(bad)} flagged runs" if len(bad) == len(both) else f"{len(bad)} runs"
+                if used == {"nvml_power_integration"}:
+                    lines += [f"> **Note:** the NVML energy counter disagrees with the power sensor by more than 25% "
+                              f"({runs_txt}). These runs budgeted on the **power sensor** "
+                              "(`gpu_method: power`), so their energy numbers are not affected; the counter on "
+                              "this GPU is unreliable.", ""]
+                else:
+                    lines += [f"> **Warning:** the NVML energy counter disagrees with the power sensor by more than "
+                              f"25% ({runs_txt}). These runs budgeted on the **counter**, so their energy numbers "
+                              "are unreliable. Rerun with `energy: {gpu_method: power}`.", ""]
     lines += ["## Accuracy and resources per budget", "",
               "| strategy | budget | test acc | ± std | energy used | GPU / CPU | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    cpu_tag = " (est.)" if any(
-        isinstance(src, dict) and src.get("cpu") == "estimated_tdp" for src in df.energy_sources
-    ) else ""
+    cpu_srcs = {src.get("cpu") for src in df.energy_sources if isinstance(src, dict)}
+    cpu_tag = " (est.)" if "estimated_tdp" in cpu_srcs else ""
+    gpu_only = cpu_srcs == {"none"}
     fmt = lambda v, f: "-" if pd.isna(v) else format(v, f)
     for _, r in s.sort_values(["budget_kj", "strategy"]).iterrows():
         lines.append(
             f"| {r.strategy} | {_j(r.budget_j)} | {100 * r.test_acc:.2f}% | {fmt(100 * r.test_acc_std, '.2f')} "
-            f"| {_j(1000 * r.energy_kj)} | {_j(1000 * r.gpu_kj)} / {_j(1000 * r.cpu_kj)}{cpu_tag} "
+            f"| {_j(1000 * r.energy_kj)} | "
+            + ("GPU only" if gpu_only else f"{_j(1000 * r.gpu_kj)} / {_j(1000 * r.cpu_kj)}{cpu_tag}") + " "
             f"| {100 * r.budget_used:.0f}% | {r.time_s:.0f} | {fmt(r.gpu_util, '.0f')} "
             f"| {fmt(r.gpu_mem_mb, '.0f')} | {r.rss_mb:.0f} | {r.co2_g:.3g} |"
         )
