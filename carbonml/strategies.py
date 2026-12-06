@@ -20,6 +20,9 @@ Adaptive
                     candidate grid (architecture, width, batch size, precision,
                     resolution, data fraction, CPU threads), then spends what is
                     left of the budget on the winner, warm-started.
+* ``carbon_opt_lc`` - carbon_opt, but candidates are ranked by the accuracy their
+                    learning curve predicts at the energy they would get if they
+                    won, not by their accuracy after a short probe.
 
 Every strategy implements ``run(session)`` and keeps ``self.current`` pointing
 at the model it would submit if the budget ran out right now.
@@ -125,9 +128,12 @@ class Progressive(Strategy):
                 return
 
 
-def fit_saturating(e: np.ndarray, acc: np.ndarray):
-    """Fit acc(E) = a - b * E^-c (power-law learning curve). Returns (a, b, c) or None."""
-    if len(e) < 4:
+def fit_saturating(e: np.ndarray, acc: np.ndarray, min_points: int = 4):
+    """Fit acc(E) = a - b * E^-c (power-law learning curve). Returns (a, b, c) or None.
+
+    ``E`` is normalised by its maximum, so predictions use ``E / e.max()``.
+    """
+    if len(e) < min_points:
         return None
     e = e / e.max()
     best = None
@@ -265,10 +271,19 @@ class CarbonOptimizer(Strategy):
             ru.model = ru.opt = None
         return runs[:keep]
 
+    def _probe(self, s, run, slice_j, r):
+        """Train one candidate for its probe slice in round ``r``."""
+        s.train(run, energy_cap_j=slice_j, phase=f"probe{r}")
+
+    def _score(self, run):
+        """Ranking score of a candidate after a round: its latest validation accuracy."""
+        return run.last_val_acc
+
     def run(self, s):
         cands = self.params.get("candidates", DEFAULT_CANDIDATES)
         eta = self.params.get("eta", 2)
         explore_frac = self.params.get("explore_frac", 0.3)
+        self._session, self._explore_frac = s, explore_frac
         valid = {f.name for f in fields(TrainConfig)}
         configs = []
         for c in cands:
@@ -288,7 +303,7 @@ class CarbonOptimizer(Strategy):
         alive = list(range(n))
         for r in range(rounds):
             for i in alive:
-                s.train(runs[i], energy_cap_j=slice_j, phase=f"probe{r}")
+                self._probe(s, runs[i], slice_j, r)
                 if self.current is None or runs[i].last_val_acc > self.current.last_val_acc:
                     self.current = runs[i]
             if r == 0:
@@ -301,11 +316,13 @@ class CarbonOptimizer(Strategy):
                         "params": ru.params,
                         "val_acc_after_probe": ru.last_val_acc,
                     })
-            # diverged candidates rank last (val acc 0) and never survive if anything else does
-            ranked = sorted(alive, key=lambda i: (not runs[i].diverged, runs[i].last_val_acc), reverse=True)
+            # diverged candidates rank last and never survive if anything else does
+            scores = {i: self._score(runs[i]) for i in alive}
+            ranked = sorted(alive, key=lambda i: (not runs[i].diverged, scores[i]), reverse=True)
             keep = max(1, len(alive) // eta)
+            s.event("halving_round", round=r, survivors=[runs[i].cfg.short() for i in ranked[:keep]],
+                    scores={runs[i].cfg.short(): round(float(scores[i]), 4) for i in ranked})
             alive = ranked[:keep]
-            s.event("halving_round", round=r, survivors=[runs[i].cfg.short() for i in alive])
             slice_j *= eta
             if len(alive) == 1:
                 break
@@ -318,6 +335,85 @@ class CarbonOptimizer(Strategy):
         s.event("winner", config=win.cfg.short(), probe_val=win.last_val_acc)
         win.cfg = win.cfg.with_(schedule="linear_budget")
         s.train(win, schedule_span_j=s.remaining_j, schedule_offset_j=s.spent_j)
+
+
+@register
+class CarbonOptimizerLC(CarbonOptimizer):
+    """carbon_opt with learning-curve-aware ranking.
+
+    Plain successive halving ranks candidates by validation accuracy after a short,
+    equal-energy probe, which favours models that learn fast early but plateau low.
+    Here every probe slice is split into two halves with a validation pass after each,
+    so a candidate collects (energy, accuracy) points across rounds. With 3 or more
+    points, a power law (``fit_saturating``) is extrapolated to the energy the
+    candidate would end with if it won: its energy so far plus the non-exploration
+    budget. That prediction, clipped to [latest val acc, 1], is the ranking score;
+    with fewer points or a failed fit the score is the latest val accuracy.
+
+    Probe validation passes use only the first ``probe_val_size`` (default 1000)
+    validation images to keep their energy cost down. The winner's training and the
+    final test accuracy are unchanged.
+    """
+
+    name = "carbon_opt_lc"
+    adaptive = True
+
+    def _probe(self, s, run, slice_j, r):
+        if not hasattr(self, "_points"):
+            self._points: dict[int, list[tuple[float, float]]] = {}
+            self.notes["lc_predictions"] = []
+        n_val = self.params.get("probe_val_size", 1000)
+        pts = self._points.setdefault(id(run), [])
+        for half in range(2):
+            s.train(run, energy_cap_j=slice_j / 2, phase=f"probe{r}.{half}", eval_max_samples=n_val)
+            if run.diverged:
+                return
+            pts.append((float(run.energy_j), float(run.last_val_acc)))
+
+    def _score(self, run):
+        last = float(run.last_val_acc)
+        if run.diverged:
+            return last
+        pts = getattr(self, "_points", {}).get(id(run), [])
+        e_final = run.energy_j + (1.0 - self._explore_frac) * self._session.budget_j
+        fit, pred = None, last
+        if len(pts) >= 3:
+            e = np.array([p[0] for p in pts])
+            a = np.array([p[1] for p in pts])
+            fit = fit_saturating(e, a, min_points=3)
+            if fit is not None:
+                A, B, C = fit
+                raw = A - B * (e_final / e.max()) ** -C
+                if np.isfinite(raw):
+                    pred = float(min(max(raw, last), 1.0))
+                else:
+                    fit = None
+        rec = {
+            "config": run.cfg.short(),
+            "points": [[round(x, 1), round(y, 4)] for x, y in pts],
+            "fit": [float(v) for v in fit] if fit is not None else None,
+            "e_final_j": round(float(e_final), 1),
+            "last_val_acc": last,
+            "predicted": pred,
+        }
+        preds = self.notes.setdefault("lc_predictions", [])
+        # keep the latest record per candidate (runs are scored once per round)
+        for k, old in enumerate(preds):
+            if old.get("_id") == id(run):
+                preds[k] = {**rec, "_id": id(run)}
+                break
+        else:
+            preds.append({**rec, "_id": id(run)})
+        return pred
+
+    def run(self, s):
+        try:
+            super().run(s)
+        finally:  # also when the budget runs out mid-strategy (BudgetExhausted)
+            # drop internal ids before the notes are written to runs.jsonl
+            self.notes["lc_predictions"] = [
+                {k: v for k, v in p.items() if k != "_id"} for p in self.notes.get("lc_predictions", [])
+            ]
 
 
 def make_strategy(spec: dict | str, base: TrainConfig) -> Strategy:

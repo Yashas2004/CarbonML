@@ -258,12 +258,15 @@ class BudgetSession:
         eval_every_epochs: float = 1.0,
         phase: str = "train",
         evaluate_at_end: bool = True,
+        eval_max_samples: int | None = None,
     ) -> Run:
         """Train ``run`` until ``epochs`` more epochs, ``energy_cap_j`` more joules,
         or the session budget - whichever first. Raises BudgetExhausted at budget end.
 
         ``schedule_span_j`` / ``schedule_offset_j`` define the energy window the
         ``linear_budget`` LR schedule decays over (defaults to the whole budget).
+        ``eval_max_samples`` limits the validation passes during this call to the first
+        n validation images (cheaper probes); None uses the full validation set.
         """
         cfg = run.cfg
         if run.diverged:
@@ -354,7 +357,7 @@ class BudgetSession:
                     pass  # e.g. a micro-benchmark slice: no validation pass needed
                 else:
                     # epoch boundary, end of an energy/epoch slice: refresh val accuracy
-                    self.evaluate(run, phase=phase)
+                    self.evaluate(run, phase=phase, max_samples=eval_max_samples)
                     next_eval = run.epochs_done + eval_every_epochs
         run.energy_j += self.spent_j - start_e
         if stop_reason == "budget":
@@ -364,11 +367,14 @@ class BudgetSession:
     @torch.no_grad()
     def accuracy(
         self, model: nn.Module, split: str = "val", precision: str = "fp32", batch_size=1000,
-        resolution: int | None = None,
+        resolution: int | None = None, max_samples: int | None = None,
     ) -> float:
+        """Accuracy on ``split``; ``max_samples`` uses only its first n images."""
         model.eval()
         x = getattr(self.data, f"x_{split}")
         y = getattr(self.data, f"y_{split}")
+        if max_samples is not None:
+            x, y = x[:max_samples], y[:max_samples]
         mean = torch.tensor(self.data.mean, device=self.device).view(1, -1, 1, 1)
         std = torch.tensor(self.data.std, device=self.device).view(1, -1, 1, 1)
         correct = 0
@@ -382,13 +388,21 @@ class BudgetSession:
         model.train()
         return correct / len(x)
 
-    def evaluate(self, run: Run, phase: str = "train") -> float:
-        """Validation accuracy (energy is charged to the budget). Logs a curve point."""
+    def evaluate(self, run: Run, phase: str = "train", max_samples: int | None = None) -> float:
+        """Validation accuracy (energy is charged to the budget). Logs a curve point.
+
+        ``max_samples`` evaluates on the first n validation images only (cheaper probes).
+        """
         # evaluate at the current training resolution (progressive resizing phases)
         e0 = self.spent_j
-        acc = self.accuracy(run.model, "val", run.cfg.precision, resolution=run.cfg.resolution)
+        acc = self.accuracy(run.model, "val", run.cfg.precision, resolution=run.cfg.resolution,
+                            max_samples=max_samples)
         self._sync()
-        self._eval_j = self.spent_j - e0
+        # _eval_j predicts the cost of the next (full) eval pass for the budget check, so
+        # scale a subset pass up to the full validation set
+        n_val = len(self.data.y_val)
+        n_used = min(max_samples, n_val) if max_samples is not None else n_val
+        self._eval_j = (self.spent_j - e0) * n_val / max(n_used, 1)
         run.last_val_acc = acc
         self.curve.append(
             CurvePoint(self.spent_j, self.elapsed_s, run.samples_seen, round(run.epochs_done, 3), acc,

@@ -65,7 +65,7 @@ def test_loader_fraction_and_resolution(data):
 def test_strategy_respects_budget(data, name):
     base = TrainConfig(arch="cnn", width=0.5, batch_size=64, epochs=2, warmup_steps=5)
     spec = {"name": name}
-    if name == "carbon_opt":
+    if name.startswith("carbon_opt"):
         spec["candidates"] = [{"arch": "cnn", "width": 0.5}, {"arch": "cnn", "width": 0.25}]
     strat = make_strategy(spec, base)
     budget = 40.0  # joules - small
@@ -190,3 +190,51 @@ def test_gpu_method_and_cross_check(monkeypatch, method, expected_w):
     rep = m.stop()
     assert rep.gpu_j / rep.elapsed_s == pytest.approx(expected_w, rel=0.15)
     assert rep.gpu_j_counter / rep.gpu_j_power == pytest.approx(2.0, rel=0.15)
+
+
+def test_carbon_opt_score_is_last_val_acc():
+    """carbon_opt's ranking is unchanged: it scores a candidate by its latest val accuracy."""
+    from types import SimpleNamespace
+
+    strat = make_strategy("carbon_opt", TrainConfig(arch="cnn"))
+    for acc in (0.0, 0.42, 0.9):
+        assert strat._score(SimpleNamespace(last_val_acc=acc, diverged=False)) == acc
+
+
+def test_carbon_opt_lc_extrapolates_learning_curve():
+    """A rising, saturating curve is extrapolated above the last point and stays <= 1."""
+    from types import SimpleNamespace
+
+    strat = make_strategy("carbon_opt_lc", TrainConfig(arch="cnn"))
+    strat._session, strat._explore_frac = SimpleNamespace(budget_j=10_000.0), 0.25
+    run = SimpleNamespace(last_val_acc=0.60, diverged=False, energy_j=400.0, cfg=TrainConfig(arch="cnn"))
+    e = np.array([50.0, 100.0, 200.0, 400.0])
+    strat._points = {id(run): [(float(x), float(0.8 - 0.3 * (x / 400.0) ** -0.5 / 1.5)) for x in e]}
+    run.last_val_acc = strat._points[id(run)][-1][1]
+    pred = strat._score(run)
+    rec = strat.notes["lc_predictions"][-1]
+    assert rec["fit"] is not None and rec["e_final_j"] == 400.0 + 0.75 * 10_000.0
+    assert run.last_val_acc < pred <= 1.0
+    # too few points: falls back to the latest val accuracy
+    strat._points = {id(run): [(100.0, 0.5), (200.0, 0.55)]}
+    run.last_val_acc = 0.55
+    assert strat._score(run) == 0.55
+
+
+def test_carbon_opt_lc_records_predictions(data):
+    base = TrainConfig(arch="cnn", width=0.25, batch_size=64, warmup_steps=5)
+    cands = [{"arch": "cnn", "width": w} for w in (0.25, 0.5, 0.75, 1.0)]
+    strat = make_strategy(
+        {"name": "carbon_opt_lc", "candidates": cands, "min_probe_epochs": 0.0, "probe_val_size": 100}, base
+    )
+    with BudgetSession(data, 150.0, device="cpu") as s:
+        final = strat.execute(s)
+    assert final is not None
+    preds = strat.notes["lc_predictions"]
+    assert preds and all("_id" not in p for p in preds)
+    for p in preds:
+        assert {"config", "points", "fit", "e_final_j", "last_val_acc", "predicted"} <= set(p)
+        assert p["last_val_acc"] <= p["predicted"] <= 1.0
+    assert all(len(p["points"]) >= 2 for p in preds)
+    rounds = [e for e in s.events if e["kind"] == "halving_round"]
+    assert rounds and all("scores" in e for e in rounds)
