@@ -105,6 +105,71 @@ def test_run_experiment_end_to_end(tmp_path):
     assert write_summary(out).exists()
 
 
+def test_idle_baseline_records_active_energy(tmp_path):
+    cfg = {
+        "name": "idle",
+        "dataset": "synthetic",
+        "dataset_kwargs": {"n_train": 400, "n_val": 100, "n_test": 100},
+        "device": "cpu",
+        "seeds": [0, 1],
+        "energy": {"idle_baseline": True, "idle_seconds": 0.3, "idle_settle_s": 0},
+        "base_config": {"arch": "cnn", "width": 0.25, "batch_size": 64, "epochs": 1},
+        "budgets_kj": [0.02],
+        "strategies": ["budget_lr"],
+    }
+    out = run_experiment(cfg, tmp_path, log=lambda *a: None)
+    rows = [json.loads(line) for line in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+    for r in rows:
+        assert r["idle_w"] > 0 and r["idle_s"] >= 0.25
+        assert r["active_j"] == pytest.approx(max(0.0, r["energy_j"] - r["idle_w"] * r["time_s"]))
+        assert r["budget_used_frac"] == pytest.approx(r["energy_j"] / r["budget_j"])  # budget on gross energy
+    from carbonml.analysis import write_summary
+
+    text = write_summary(out).read_text(encoding="utf-8")
+    assert "active energy (idle W)" in text and " W) |" in text and "not recorded" not in text
+
+
+def test_summary_without_idle_columns_and_bootstrap_cis():
+    import pandas as pd
+
+    from carbonml.analysis import bootstrap_accuracy_ci, bootstrap_savings_ci, energy_savings, summarize
+
+    rows = []
+    for seed, (r_lo, r_hi, f_lo) in enumerate([(0.70, 0.90, 0.80), (0.72, 0.92, 0.90)]):
+        rows += [
+            {"strategy": "ref", "budget_j": 1000.0, "seed": seed, "test_acc": r_lo, "energy_j": 1000.0},
+            {"strategy": "ref", "budget_j": 2000.0, "seed": seed, "test_acc": r_hi, "energy_j": 2000.0},
+            {"strategy": "fast", "budget_j": 1000.0, "seed": seed, "test_acc": f_lo, "energy_j": 1000.0},
+        ]
+    df = pd.DataFrame(rows)
+    for col in ("gpu_j", "cpu_j", "budget_used_frac", "time_s", "gpu_util_mean", "gpu_mem_peak_mb",
+                "rss_peak_mb", "co2_g"):
+        df[col] = 1.0
+    s = summarize(df)  # old runs: no idle_w / active_j columns
+    assert s.idle_w.isna().all() and s.active_kj.isna().all()
+
+    ci = bootstrap_accuracy_ci(df, b=4000).set_index(["strategy", "budget_j"])
+    # with 2 seeds the percentile interval is the range of the two seeds
+    assert ci.loc[("ref", 2000.0)].acc_ci_lo == pytest.approx(0.90)
+    assert ci.loc[("ref", 2000.0)].acc_ci_hi == pytest.approx(0.92)
+
+    # point estimate: target = 0.91 - 0.005 and fast's mean is 0.85, so it is not reached
+    assert math.isnan(energy_savings(df, "ref").set_index("strategy").loc["fast"].saving_vs_reference)
+    sv = bootstrap_savings_ci(df, "ref", b=4000).set_index("strategy")
+    assert sv.loc["ref"].reached_frac == 1.0 and sv.loc["ref"].saving_ci_lo == pytest.approx(0.0)
+    # reached only if fast resamples seed 1 twice (0.90) and ref resamples seed 0 twice (target 0.895): p = 1/16
+    assert 0.03 < sv.loc["fast"].reached_frac < 0.1
+    assert sv.loc["fast"].saving_ci_hi == pytest.approx(0.5)
+
+
+def test_cli_meter_idle(capsys):
+    from carbonml.cli import main
+
+    assert main(["meter", "--idle", "0.3", "--device", "cpu", "--arch", "cnn"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["arch"] == "cnn" and res["idle_w"] > 0 and res["idle_s"] >= 0.25
+
+
 def test_budget_overshoot_is_small():
     data = make_synthetic(n_train=2000, n_val=200, n_test=200)
     base = TrainConfig(arch="cnn", width=0.5, batch_size=64, warmup_steps=5)

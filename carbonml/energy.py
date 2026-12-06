@@ -324,6 +324,29 @@ class EnergyMeter:
         self.report = self.stop()
 
 
+def measure_idle_power(device: str = "cpu", seconds: float = 10.0, settle_s: float = 0.0, **meter_kw) -> dict:
+    """Mean power drawn while nothing runs, measured with the same meter settings as a run.
+
+    Load the model onto the device (and synchronise) *before* calling this, so the
+    reading reflects an idle-but-ready process (CUDA context and weights resident).
+    ``settle_s`` waits first, e.g. to let the GPU drop out of a high power state after
+    a previous run. The measurement never counts against a training budget.
+    """
+    if settle_s > 0:
+        time.sleep(settle_s)
+    meter = EnergyMeter(device=device, **meter_kw).start()
+    time.sleep(seconds)
+    rep = meter.stop()
+    dt = max(rep.elapsed_s, 1e-9)
+    return {
+        "idle_w": rep.total_j / dt,
+        "idle_gpu_w": rep.gpu_j / dt,
+        "idle_cpu_w": rep.cpu_j / dt,
+        "idle_s": rep.elapsed_s,
+        "sources": rep.sources,
+    }
+
+
 def try_set_gpu_power_limit(watts: float | None, gpu_index: int = 0) -> str:
     """Optionally cap GPU board power (a 'hardware configuration' knob).
 

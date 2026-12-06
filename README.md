@@ -91,7 +91,8 @@ pip install -e ".[gpu,dev]"     # on a Mac or CPU-only machine: pip install -e "
 # then check: python -c "import torch; print(torch.cuda.is_available())"   -> True
 
 carbonml meter                          # which energy backends work on this machine?
-pytest -q                               # 28 tests on CPU
+carbonml meter --idle 10                # idle power for 10 s with the model loaded
+pytest -q                               # 31 tests on CPU
 carbonml run configs/smoke.yaml         # whole pipeline on synthetic data, ~1 min on CPU
 ```
 
@@ -252,6 +253,10 @@ The anneal result at 64 kJ is mostly luck: seed 0 picked ResNet-8 by 0.003
   counter read about 2.07x the power sensor (median; range 2.00–2.30) in all 64 runs
   of the v2 experiment. The power sensor matches `nvidia-smi`, so the counter was not
   used: v2 budgets on the integrated power sensor.
+- **Idle baseline (optional).** With `energy: {idle_baseline: true}` each run first measures idle
+  power for `idle_seconds` (default 10) with the model loaded, outside the budget, and records
+  `idle_w` and `active_j` = gross − idle × time next to gross energy. Budgets always stay on gross
+  energy. The v2 runs predate this option, so their summary shows it as not recorded.
 - **Estimated mode.** On machines without readable counters (macOS, Windows,
   most containers, Colab's CPU) CPU energy is `(idle + util × (TDP − idle)) × time`.
   Those runs are marked `estimated` and `summary.md` says so. Use them to compare

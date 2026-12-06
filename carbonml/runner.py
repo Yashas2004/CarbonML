@@ -13,7 +13,8 @@ import torch
 import yaml
 
 from .data import load_dataset
-from .energy import EnergyMeter, try_set_gpu_power_limit
+from .energy import EnergyMeter, measure_idle_power, try_set_gpu_power_limit
+from .models import build_model
 from .strategies import make_strategy
 from .trainer import BudgetSession, TrainConfig, resolve_device
 
@@ -75,6 +76,15 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
     # ---- meter options, e.g. energy: {include_cpu: false} for GPU-only budgets, or
     # energy: {cpu_tdp_w: 45} to set the CPU power used by the estimate (laptops!)
     meter_kw = dict(cfg.get("energy", {}))
+    # energy: {idle_baseline: true} measures idle power before each run (outside the budget)
+    # and records active energy = gross - idle_w x time. Budgets always stay on gross energy.
+    idle = None
+    if meter_kw.pop("idle_baseline", False):
+        idle = {"seconds": float(meter_kw.pop("idle_seconds", 10.0)),
+                "settle_s": float(meter_kw.pop("idle_settle_s", 2.0))}
+    else:
+        meter_kw.pop("idle_seconds", None)
+        meter_kw.pop("idle_settle_s", None)
     if cfg.get("carbon_intensity_g_per_kwh"):
         meter_kw["carbon_intensity_g_per_kwh"] = cfg["carbon_intensity_g_per_kwh"]
 
@@ -117,7 +127,7 @@ def run_experiment(cfg: dict, out_dir: str | None = None, log=print) -> Path:
                     log(f"skip {key} (already in runs.jsonl)")
                     continue
                 log(f"\n=== {strat.label} | budget {_fmt_j(budget)} | seed {seed} ===")
-                rec = run_one(data, strat, budget, seed, device, meter_kw, log)
+                rec = run_one(data, strat, budget, seed, device, meter_kw, log, idle=idle)
                 with runs_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, default=float) + "\n")
                 log(f"=> test_acc={rec['test_acc']:.4f} energy={_fmt_j(rec['energy_j'])} "
@@ -129,8 +139,26 @@ def _fmt_j(j: float) -> str:
     return f"{j / 1000:.2f} kJ" if j >= 1000 else f"{j:.0f} J"
 
 
-def run_one(data, strat, budget_j, seed, device, meter_kw=None, log=print) -> dict:
-    torch.manual_seed(seed)
+def idle_baseline(data, cfg: TrainConfig, device: str, seconds: float = 10.0, settle_s: float = 0.0,
+                  meter_kw=None) -> dict:
+    """Idle power with ``cfg``'s model resident on ``device`` (nothing training)."""
+    model = build_model(cfg.arch, data.num_classes, data.in_channels, cfg.width).to(device)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    try:
+        return measure_idle_power(device, seconds, settle_s=settle_s, **(meter_kw or {}))
+    finally:
+        del model
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+
+def run_one(data, strat, budget_j, seed, device, meter_kw=None, log=print, idle=None) -> dict:
+    idle_rec = None
+    if idle:
+        idle_rec = idle_baseline(data, strat.base, device, idle["seconds"], idle.get("settle_s", 0.0), meter_kw)
+        log(f"[idle_baseline] {idle_rec['idle_w']:.1f} W over {idle_rec['idle_s']:.1f} s (not counted in the budget)")
+    torch.manual_seed(seed)  # after the idle model, so runs are identical with or without the baseline
     meter = EnergyMeter(device=device, **(meter_kw or {}))
     if device.startswith("cuda"):
         torch.cuda.reset_peak_memory_stats()
@@ -164,6 +192,10 @@ def run_one(data, strat, budget_j, seed, device, meter_kw=None, log=print) -> di
         "kwh": rep.kwh,
         "co2_g": rep.co2_g,
         "energy_sources": rep.sources,
+        # idle baseline (None unless energy.idle_baseline): active = gross - idle power x time
+        "idle_w": idle_rec["idle_w"] if idle_rec else None,
+        "idle_s": idle_rec["idle_s"] if idle_rec else None,
+        "active_j": max(0.0, rep.total_j - idle_rec["idle_w"] * rep.elapsed_s) if idle_rec else None,
         "final_config": asdict(final.cfg) if final else None,
         "samples_seen": final.samples_seen if final else 0,
         "params": final.params if final else 0,

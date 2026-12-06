@@ -36,6 +36,11 @@ def main(argv=None):
     m = sub.add_parser("meter", help="print which energy backends are available on this machine")
     m.add_argument("--device", default="auto")
     m.add_argument("--seconds", type=float, default=3.0)
+    m.add_argument("--idle", type=float, default=None, metavar="SECONDS",
+                   help="measure idle power for SECONDS with the model loaded (no training)")
+    m.add_argument("--arch", default="resnet20", help="model to load for --idle")
+    m.add_argument("--gpu-method", default="counter", choices=["counter", "power"])
+    m.add_argument("--no-cpu", action="store_true", help="GPU energy only (like energy: {include_cpu: false})")
 
     a = p.parse_args(argv)
     if a.cmd == "run":
@@ -57,10 +62,23 @@ def main(argv=None):
         cfg = TrainConfig(arch=a.arch, batch_size=a.batch_size, precision=a.precision)
         print(json.dumps(calibrate(data, cfg, dev), indent=2))
     elif a.cmd == "meter":
-        from .energy import EnergyMeter
+        from .energy import EnergyMeter, measure_idle_power
 
         dev = resolve_device(a.device)
-        meter = EnergyMeter(device=dev).start()
+        kw = {"gpu_method": a.gpu_method, "include_cpu": not a.no_cpu}
+        if a.idle:
+            import torch
+
+            from .models import build_model
+
+            model = build_model(a.arch).to(dev)
+            if dev.startswith("cuda"):
+                torch.cuda.synchronize()
+            res = measure_idle_power(dev, a.idle, **kw)
+            del model
+            print(json.dumps({"arch": a.arch, "device": dev, **res}, indent=2))
+            return 0
+        meter = EnergyMeter(device=dev, **kw).start()
         time.sleep(a.seconds)
         print(json.dumps(meter.stop().to_dict(), indent=2))
     return 0

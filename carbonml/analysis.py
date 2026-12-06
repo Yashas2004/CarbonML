@@ -9,6 +9,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
 # Fixed categorical order: colour follows the strategy, never its rank.
@@ -43,7 +44,15 @@ def _colors(labels):
     return {s: (PALETTE[i % len(PALETTE)], MARKERS[i % len(MARKERS)]) for i, s in enumerate(labels)}
 
 
+BOOTSTRAP_B = 10000
+
+
 def summarize(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    for col in ("idle_w", "active_j"):  # runs from before the idle baseline existed
+        if col not in df.columns:
+            df[col] = np.nan
+    df[["idle_w", "active_j"]] = df[["idle_w", "active_j"]].astype(float)
     g = df.groupby(["strategy", "budget_j"])
     out = g.agg(
         test_acc=("test_acc", "mean"),
@@ -57,6 +66,8 @@ def summarize(df: pd.DataFrame) -> pd.DataFrame:
         gpu_mem_mb=("gpu_mem_peak_mb", "mean"),
         rss_mb=("rss_peak_mb", "mean"),
         co2_g=("co2_g", "mean"),
+        idle_w=("idle_w", lambda x: x.mean(skipna=False)),
+        active_kj=("active_j", lambda x: x.mean(skipna=False) / 1000),
         n=("seed", "count"),
     ).reset_index()
     out["budget_kj"] = out["budget_j"] / 1000
@@ -82,6 +93,67 @@ def energy_savings(df: pd.DataFrame, reference: str = "static", tolerance: float
             "energy_to_target_kj": e,
             "saving_vs_reference": (1 - e / ref_e) if len(ok) and ref_e > 0 else float("nan"),
             "best_acc": grp.test_acc.max(),
+        })
+    return pd.DataFrame(rows)
+
+
+def _boot_means(x: np.ndarray, rng: np.random.Generator, b: int) -> np.ndarray:
+    """Bootstrap distribution of the mean of ``x`` (resampling seeds with replacement)."""
+    x = np.asarray(x, dtype=float)
+    return x[rng.integers(0, len(x), size=(b, len(x)))].mean(axis=1)
+
+
+def bootstrap_accuracy_ci(df: pd.DataFrame, level: float = 0.95, b: int = BOOTSTRAP_B, seed: int = 0) -> pd.DataFrame:
+    """Percentile bootstrap CI of each (strategy, budget) mean test accuracy, resampling seeds.
+
+    With n seeds the resampled mean can only take a few values; with 2 seeds the 95 %
+    interval is simply the range of the two seeds."""
+    rng = np.random.default_rng(seed)
+    lo_q, hi_q = 100 * (1 - level) / 2, 100 * (1 + level) / 2
+    rows = []
+    for (strat, budget), grp in df.groupby(["strategy", "budget_j"]):
+        m = _boot_means(grp.test_acc.to_numpy(), rng, b)
+        rows.append({"strategy": strat, "budget_j": budget, "acc_ci_lo": np.percentile(m, lo_q),
+                     "acc_ci_hi": np.percentile(m, hi_q), "n": len(grp)})
+    return pd.DataFrame(rows)
+
+
+def bootstrap_savings_ci(df: pd.DataFrame, reference: str = "static", tolerance: float = 0.005,
+                         level: float = 0.95, b: int = BOOTSTRAP_B, seed: int = 0) -> pd.DataFrame:
+    """Bootstrap the energy-to-match saving of :func:`energy_savings`.
+
+    Each replicate resamples the seeds of every (strategy, budget) group, recomputes the
+    target (reference's best mean accuracy - tolerance), the reference's energy to target and
+    each strategy's energy to target. Returns the percentile CI over replicates where both
+    reached the target, and the fraction of replicates where the strategy reached it."""
+    if reference not in set(df.strategy):
+        return pd.DataFrame()
+    rng = np.random.default_rng(seed)
+    groups = {k: g for k, g in df.groupby(["strategy", "budget_j"])}
+    acc = {k: _boot_means(g.test_acc.to_numpy(), rng, b) for k, g in groups.items()}
+    en = {k: _boot_means(g.energy_j.to_numpy(), rng, b) for k, g in groups.items()}
+    strategies = sorted({k[0] for k in groups})
+
+    def energy_to(strat, target):  # (b,) least energy whose mean acc >= target, NaN if none
+        keys = [k for k in groups if k[0] == strat]
+        a = np.stack([acc[k] for k in keys])
+        e = np.stack([en[k] for k in keys])
+        return np.where(a >= target, e, np.inf).min(axis=0)
+
+    ref_keys = [k for k in groups if k[0] == reference]
+    target = np.stack([acc[k] for k in ref_keys]).max(axis=0) - tolerance
+    ref_e = energy_to(reference, target)  # always finite: the reference reaches its own target
+    lo_q, hi_q = 100 * (1 - level) / 2, 100 * (1 + level) / 2
+    rows = []
+    for strat in strategies:
+        e = energy_to(strat, target)
+        ok = np.isfinite(e)
+        sav = 1 - e[ok] / ref_e[ok]
+        rows.append({
+            "strategy": strat,
+            "reached_frac": ok.mean(),
+            "saving_ci_lo": np.percentile(sav, lo_q) if ok.any() else np.nan,
+            "saving_ci_hi": np.percentile(sav, hi_q) if ok.any() else np.nan,
         })
     return pd.DataFrame(rows)
 
@@ -275,27 +347,60 @@ def write_summary(exp_dir: str | Path, reference: str = "static") -> Path:
                               f"25% ({runs_txt}). These runs budgeted on the **counter**, so their energy numbers "
                               "are unreliable. Rerun with `energy: {gpu_method: power}`.", ""]
     lines += ["## Accuracy and resources per budget", "",
-              "| strategy | budget | test acc | ± std | energy used | GPU / CPU | budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| strategy | budget | test acc | ± std | 95% CI | energy used | active energy (idle W) | GPU / CPU "
+              "| budget used | time s | GPU util % | GPU mem MB | RSS MB | gCO2e |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    ci = bootstrap_accuracy_ci(df).set_index(["strategy", "budget_j"])
     cpu_srcs = {src.get("cpu") for src in df.energy_sources if isinstance(src, dict)}
     cpu_tag = " (est.)" if "estimated_tdp" in cpu_srcs else ""
     gpu_only = cpu_srcs == {"none"}
     fmt = lambda v, f: "-" if pd.isna(v) else format(v, f)
     for _, r in s.sort_values(["budget_kj", "strategy"]).iterrows():
+        c = ci.loc[(r.strategy, r.budget_j)]
+        ci_txt = f"{100 * c.acc_ci_lo:.2f}-{100 * c.acc_ci_hi:.2f}" if c.n > 1 else "-"
+        active = "not recorded" if pd.isna(r.idle_w) else f"{_j(1000 * r.active_kj)} ({r.idle_w:.1f} W)"
         lines.append(
             f"| {r.strategy} | {_j(r.budget_j)} | {100 * r.test_acc:.2f}% | {fmt(100 * r.test_acc_std, '.2f')} "
-            f"| {_j(1000 * r.energy_kj)} | "
+            f"| {ci_txt} | {_j(1000 * r.energy_kj)} | {active} | "
             + ("GPU only" if gpu_only else f"{_j(1000 * r.gpu_kj)} / {_j(1000 * r.cpu_kj)}{cpu_tag}") + " "
             f"| {100 * r.budget_used:.0f}% | {r.time_s:.0f} | {fmt(r.gpu_util, '.0f')} "
             f"| {fmt(r.gpu_mem_mb, '.0f')} | {r.rss_mb:.0f} | {r.co2_g:.3g} |"
         )
+    n_seeds = int(s.n.min()) if len(s) else 0
+    if n_seeds == 2:
+        ci_note = ("With only 2 seeds per cell these intervals are not reliable: each is just the range of the two "
+                   "seeds, which understates the real uncertainty (a t-interval with 1 degree of freedom would be "
+                   "about 13x wider). Read them as seed spread, not as significance.")
+    else:
+        ci_note = f"With {n_seeds} seeds per cell these intervals are rough; more seeds narrow them."
+    lines += ["", f"95% CI: percentile bootstrap over seeds ({BOOTSTRAP_B:,} resamples). {ci_note}"]
+    if s.idle_w.notna().any():
+        lines += ["", "Active energy = gross energy - idle power x run time. Idle power is measured before each "
+                  "run with the model loaded and is not counted in the budget; budgets are on gross energy."]
+    else:
+        lines += ["", "Active energy: idle baseline not recorded for these runs "
+                  "(enable with `energy: {idle_baseline: true}`). Budgets are on gross energy."]
     sav = energy_savings(df, reference)
     if not sav.empty:
+        sci = bootstrap_savings_ci(df, reference).set_index("strategy")
         lines += ["", f"## Energy to match `{reference}` (within 0.5 pp of its best accuracy)", "",
-                  "| strategy | target acc | energy to target | saving vs reference |", "|---|---|---|---|"]
+                  "| strategy | target acc | energy to target | saving vs reference | 95% CI (bootstrap) |",
+                  "|---|---|---|---|---|"]
         for _, r in sav.iterrows():
+            b = sci.loc[r.strategy]
+            if b.reached_frac == 0:
+                ci_txt = "-"
+            else:
+                ci_txt = f"{100 * b.saving_ci_lo:.0f}% to {100 * b.saving_ci_hi:.0f}%"
+                if b.reached_frac < 1:
+                    ci_txt += f" (target reached in {100 * b.reached_frac:.0f}% of resamples)"
             lines.append(f"| {r.strategy} | {100 * r.target_acc:.2f}% | {_j(1000 * r.energy_to_target_kj)} "
-                         f"| {fmt(100 * r.saving_vs_reference, '.0f')}{'%' if not pd.isna(r.saving_vs_reference) else ''} |")
+                         f"| {fmt(100 * r.saving_vs_reference, '.0f')}{'%' if not pd.isna(r.saving_vs_reference) else ''} "
+                         f"| {ci_txt} |")
+        lines += ["", "The CI resamples seeds within every (strategy, budget) cell, so the target and the "
+                  "reference's energy move too. Only the measured budgets are candidates, so the energy to "
+                  "target is coarse: a zero-width interval means the same budget reached the target in every "
+                  "resample, not that the saving is known exactly. The same 2-seed caveat applies."]
     picks = [(r.strategy, r.budget_j, r.seed, r.notes["winner"]) for r in df.itertuples()
              if isinstance(getattr(r, "notes", None), dict) and r.notes.get("winner")]
     if picks:
