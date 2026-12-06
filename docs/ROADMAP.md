@@ -6,10 +6,20 @@ Ideas for turning CarbonML from a solid portfolio project into a research contri
    energy-to-match-baseline table with confidence intervals. Repeat on a second
    device (e.g. Colab T4 vs a local GPU, or GPU vs CPU) to test whether the best
    strategy depends on hardware.
-2. **Learning-curve-aware carbon_opt.** Rank candidates by *extrapolated accuracy
-   at the full budget* (fit the power law on each candidate's probe curve) instead
-   of accuracy after the probe. Should fix successive halving's bias toward
-   fast-starting small models. Compare with plain SH and with Hyperband brackets.
+2. **Architecture search under a joule budget: what we learned.** Three successive-
+   halving variants were tried on CIFAR-10 (v2, 2 seeds, 8-64 kJ): plain `carbon_opt`,
+   learning-curve extrapolation (`carbon_opt_lc`) and annealed probes with a protected
+   base architecture (`carbon_opt_anneal`). All three picked the small CNN in 21 of 24
+   runs and finished last at 64 kJ (86.4-86.7 % vs 91.6 % for `progressive`). Short
+   probes favour fast starters; extrapolating 2-3 noisy points and annealing probes
+   did not change that, and protecting ResNet-20 cost energy without winning. Next ideas:
+   - **Search only over cheap knobs on top of `progressive`** (precision, batch size,
+     resolution schedule) instead of architectures, so exploration does not discard
+     the schedule that already works.
+   - **Pick the architecture without spending budget:** zero-cost proxies, or energy
+     and accuracy profiles from earlier runs (the `config_energy_profile` data).
+   - **Budget-proportional probes:** scale `explore_frac` (and probe length) with the
+     budget so large budgets get probes long enough to rank slow starters fairly.
 3. **Bayesian optimisation over configs** with energy as the cost (cost-aware BO /
    expected improvement per joule), warm-started from the energy profile table.
 4. **GPU power capping as a knob** (Zeus-style): sweep `gpu_power_limit_w` and learn
